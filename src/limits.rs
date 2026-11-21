@@ -17,6 +17,20 @@ pub(crate) const MAX_ATTRS: usize = 16;
 /// Causes walked after the error itself by `chain`, `report` and `Debug`.
 pub(crate) const MAX_CAUSE_CHAIN: usize = 32;
 
+/// Causes nested below one error, as far as `with_source` can count
+/// them. Past this the deepest causes are dropped and counted.
+pub(crate) const MAX_CAUSE_DEPTH: u32 = 1_024;
+
+/// Causes left below an error after a cut at [`MAX_CAUSE_DEPTH`]. The
+/// cut takes half of the chain at once, so that a loop that wraps one
+/// error into the next pays for a walk of the chain only once in 512
+/// rounds.
+pub(crate) const CAUSE_DEPTH_AFTER_CUT: u32 = 512;
+
+/// Bytes kept of the text of a foreign error (one that is not of this
+/// crate) when it becomes a message or a line of a report.
+pub(crate) const ERROR_FOREIGN_TEXT_BYTES: usize = 8_192;
+
 /// Characters of input that `error::echo` keeps.
 pub(crate) const ECHO_MAX_CHARS: usize = 120;
 
@@ -44,6 +58,10 @@ pub(crate) const LOG_MAX_KEY_BYTES: usize = 64;
 /// Lines a `MemorySink` keeps. The oldest are dropped first.
 pub(crate) const MEMORY_SINK_MAX_LINES: usize = 10_000;
 
+/// Interrupted writes of one log line retried in a row. The same number
+/// as for the random device.
+pub(crate) const LOG_MAX_WRITE_INTERRUPTS: usize = RANDOM_MAX_INTERRUPTS;
+
 /// Interrupted reads of the random device retried in a row.
 pub(crate) const RANDOM_MAX_INTERRUPTS: usize = 1_024;
 
@@ -64,6 +82,9 @@ mod tests {
         assert_eq!(MAX_CONTEXT_FRAMES, 32);
         assert_eq!(MAX_ATTRS, 16);
         assert_eq!(MAX_CAUSE_CHAIN, 32);
+        assert_eq!(MAX_CAUSE_DEPTH, 1_024);
+        assert_eq!(CAUSE_DEPTH_AFTER_CUT, 512);
+        assert_eq!(ERROR_FOREIGN_TEXT_BYTES, 8_192);
         assert_eq!(ECHO_MAX_CHARS, 120);
         assert_eq!(MAX_CODE_BYTES, 64);
         assert_eq!(LOG_MAX_MESSAGE_BYTES, 8_192);
@@ -74,6 +95,7 @@ mod tests {
         assert_eq!(LOG_MAX_KEY_BYTES, 64);
         assert_eq!(MEMORY_SINK_MAX_LINES, 10_000);
         assert_eq!(RANDOM_MAX_INTERRUPTS, 1_024);
+        assert_eq!(LOG_MAX_WRITE_INTERRUPTS, 1_024);
         assert_eq!(RANDOM_MAX_REFILLS, 64);
         assert_eq!(RANDOM_DRAW_BUFFER_BYTES, 256);
     }

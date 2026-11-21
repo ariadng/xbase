@@ -38,7 +38,11 @@ use crate::error::Result;
 ///   lower-case hex, a float is in the shortest form that reads back the
 ///   same (`NaN`, `inf` and `-inf` as those words).
 /// - An error is its message and the messages of its causes (32 at
-///   most), joined by `": "`.
+///   most), joined by `": "`. Each text is escaped once: the stored
+///   message of an [`Error`](crate::Error), not its already escaped
+///   `Display` output. A cause that only repeats the message above it
+///   (the std error inside an error made by `?`) is left out.
+/// - An `f32` is printed as an `f32`: `0.1`, not `0.10000000149011612`.
 /// - In a key, every byte outside `A-Z a-z 0-9 _ . -` becomes `_`, so
 ///   `user id` is `user_id` and `é` (two bytes) is `__`.
 ///
@@ -55,52 +59,78 @@ use crate::error::Result;
 /// - A [`Secret`](crate::Secret) and a [`redacted`](super::redacted)
 ///   value are always written as `[redacted]`. No option changes that.
 /// - A field is also written as `[redacted]`, whatever its value, when
-///   its key, in lower case and with `-`, `.` and the space read as
-///   `_`, **contains** one of: `password`, `passwd`, `secret`, `token`,
-///   `authorization`, `api_key`, `apikey`, `cookie`, `credential`,
-///   `private_key`, `session`. This hides too much now and then
-///   (`token_count`); that is the safe side. See
+///   its key, in lower case and with every `_`, `-`, `.` and space
+///   taken out, **contains** one of these words, folded the same way:
+///   `password`, `passwd`, `secret`, `token`, `authorization`,
+///   `api_key`, `apikey`, `cookie`, `credential`, `private_key`,
+///   `session`. So `user_password`, `X-Api-Key`, `apiKey`,
+///   `privateKey` and `private.key` are all hidden. This hides too much
+///   now and then (`token_count`); that is the safe side. See
 ///   [`redact_keys`](TextSink::redact_keys) and
 ///   [`default_redaction`](TextSink::default_redaction).
+/// - Not hidden by these words: `pwd`, `pass`, `auth`, `bearer`, `key`,
+///   `access_key`, `jwt`, `signature`, `otp`, `pin`, `cvv`,
+///   `card_number`, `dsn`, `database_url`. Add the words your program
+///   needs.
 /// - **The message is not looked at.** A password inside the message
 ///   text is written. Put data into fields, not into the message.
+/// - **The text of a value is not looked at either.** What a
+///   [`display`](super::display) or [`debug`](super::debug) value
+///   prints is written as it is; only the key of the field and the
+///   `Secret` type hide.
 ///
 /// # Size limits
 ///
-/// Sizes are counted in bytes, before escaping. A text that is too long
-/// is cut on a character border and `…[cut]` is put after it.
+/// Sizes are counted in bytes **as the line holds them, after
+/// escaping**: a line feed counts 2, U+0001 counts 5 in a text line and
+/// 6 in a JSON line. A text that is too long is cut on a character
+/// border so that what is kept fits, and `…[cut]` is put after it. The
+/// mark and the quotes are not counted. Data cannot make a text longer
+/// than its limit by being made of characters that grow when escaped.
 ///
 /// | What | Limit |
 /// |---|---|
 /// | message | 8 192 bytes |
 /// | target | 2 048 bytes |
-/// | key | 64 bytes (cut without a mark) |
+/// | key | 64 bytes before escaping (cut without a mark) |
 /// | value | 2 048 bytes; see [`max_value_bytes`](TextSink::max_value_bytes) |
 /// | fields | 64 |
 /// | line | 65 536 bytes, the line break counted |
 ///
 /// The value limit holds for text, bytes (counted as hex digits),
 /// `Display` and `Debug` values and errors (the message and all causes
-/// together). Numbers, booleans, `null` and `[redacted]` are never cut.
-/// A `Display` value is stopped at the limit: what it writes after that
-/// is not kept anywhere, so it cannot use up memory. A `Display` value
-/// that fails has `[format error]` after what it wrote.
+/// together; in a JSON line the member names of the error object, under
+/// 300 bytes, come on top). Numbers, booleans, `null` and `[redacted]`
+/// are never cut. A `Display` value is stopped at the limit: what it
+/// writes after that is not kept anywhere, so it cannot use up memory.
+/// A `Display` value that fails has `[format error]` after what it
+/// wrote.
 ///
 /// The time, level, target and message always fit in a line. Fields are
-/// added one by one; the first field that would make the line too long
-/// is left out whole, with every field after it. When fields were left
-/// out, for this reason or because there were more than 64, the line
-/// ends with `fields_dropped` and their number. The last 64 bytes of a
-/// line are kept free for that, so fields fill a line up to 65 472
-/// bytes. A line is never cut in the middle of a field.
+/// tried one by one, in the order given. A field that would make the
+/// line too long is left out whole, **and only that field**: the fields
+/// after it are still tried, each by itself. When fields were left out,
+/// for this reason or because there were more than 64, the line ends
+/// with `fields_dropped` and their number. The last 64 bytes of a line
+/// are kept free for that, so it always fits, and fields fill a line up
+/// to 65 472 bytes. A line is never cut in the middle of a field.
+///
+/// With the default value limit the first 20 fields of a record always
+/// fit, whatever data is in them and in the message. A record with more
+/// and larger fields can fill the line; later fields are then lost
+/// unless they are small enough for the room that is left. **Put the
+/// fields that matter first.**
 ///
 /// # Writing
 ///
 /// The sink does not buffer. Each record is built in memory of its own
-/// and handed to the writer in one `write_all` while a lock is held, so
+/// and handed to the writer in one go while a lock is held, so
 /// lines of different threads never mix and nothing is lost when the
 /// program ends. A writer that fails, or memory that is refused, drops
-/// the record and is counted in [`stats`](super::stats). On a pipe,
+/// the record and is counted in [`stats`](super::stats). A write that
+/// the writer reports as interrupted is tried again, 1 024 times in a
+/// row at most; after that the record is dropped and counted, so a
+/// writer that is interrupted for ever cannot hold a log call. On a pipe,
 /// lines longer than the system's `PIPE_BUF` (4 096 bytes on Linux) can
 /// still mix with the output of *another program* that writes to the
 /// same pipe.
@@ -181,7 +211,7 @@ impl TextSink {
 
     /// Writes to any writer: a file, a pipe, a buffer.
     ///
-    /// The sink does not buffer, and each line is one `write_all`. If
+    /// The sink does not buffer, and each line is written in one go. If
     /// the writer buffers (a `BufWriter`), call
     /// [`Logger::flush`](super::Logger::flush) before the program ends.
     ///

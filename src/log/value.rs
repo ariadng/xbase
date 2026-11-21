@@ -37,6 +37,10 @@ pub enum Value<'a> {
     U64(u64),
     /// A floating-point number.
     F64(f64),
+    /// A floating-point number of 32 bits. It is kept apart from `F64`
+    /// so that sinks print it in its own shortest form: `0.1`, not the
+    /// digits of the nearest `f64`, `0.10000000149011612`.
+    F32(f32),
     /// Text.
     Str(&'a str),
     /// Bytes. Sinks write them as lower-case hex.
@@ -53,8 +57,8 @@ pub enum Value<'a> {
 
 /// Types that can be the value of a log field.
 ///
-/// It is implemented for `bool`, the integer types up to 64 bits, `f32`,
-/// `f64`, `char`, `str`, `String`, `Cow<str>`, `Option<T>` (`None` is
+/// It is implemented for `bool`, the integer types up to 64 bits, `f32`
+/// ([`Value::F32`]), `f64`, `char`, `str`, `String`, `Cow<str>`, `Option<T>` (`None` is
 /// [`Value::Null`]), references to all of these, [`Error`](crate::Error),
 /// [`Secret`](crate::Secret) (always [`Value::Redacted`]), [`Value`]
 /// itself, and the wrappers made by [`display`] and [`debug`].
@@ -153,9 +157,11 @@ impl ToValue for usize {
     }
 }
 
+/// An `f32` stays an `f32` ([`Value::F32`]), so `0.1f32` is written as
+/// `0.1`.
 impl ToValue for f32 {
     fn to_value(&self) -> Value<'_> {
-        Value::F64(f64::from(*self))
+        Value::F32(*self)
     }
 }
 
@@ -269,7 +275,65 @@ impl ToValue for DebugValue<'_> {
     }
 }
 
+impl<'a> DisplayValue<'a> {
+    /// The value, borrowed for as long as the thing that was wrapped,
+    /// not only for as long as this wrapper. Use it where the wrapper
+    /// is a temporary: `to_value()` borrows from the wrapper itself and
+    /// cannot outlive the statement.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Field, Value, display};
+    ///
+    /// let addr = std::net::Ipv4Addr::LOCALHOST;
+    /// let fields = [Field::new("addr", display(&addr).into_value())];
+    /// assert!(matches!(fields[0].value(), Value::Display(_)));
+    /// ```
+    pub fn into_value(self) -> Value<'a> {
+        Value::Display(self.0)
+    }
+}
+
+impl<'a> DebugValue<'a> {
+    /// The value, borrowed for as long as the thing that was wrapped,
+    /// not only for as long as this wrapper. See
+    /// [`DisplayValue::into_value`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Field, Value, debug};
+    ///
+    /// let ids = vec![1, 2, 3];
+    /// let fields = [Field::new("ids", debug(&ids).into_value())];
+    /// assert!(matches!(fields[0].value(), Value::Debug(_)));
+    /// ```
+    pub fn into_value(self) -> Value<'a> {
+        Value::Debug(self.0)
+    }
+}
+
+/// The same as [`DisplayValue::into_value`].
+impl<'a> From<DisplayValue<'a>> for Value<'a> {
+    fn from(shown: DisplayValue<'a>) -> Value<'a> {
+        shown.into_value()
+    }
+}
+
+/// The same as [`DebugValue::into_value`].
+impl<'a> From<DebugValue<'a>> for Value<'a> {
+    fn from(shown: DebugValue<'a>) -> Value<'a> {
+        shown.into_value()
+    }
+}
+
 /// Makes any type that prints with `{}` usable as a log field.
+///
+/// **Redaction does not look inside the text.** A sink hides a field by
+/// its key, and a [`Secret`](crate::Secret) by its type. What a
+/// `Display` writes is copied into the line as it is (escaped and cut,
+/// not searched): a password that the value prints is in the log.
 ///
 /// # Examples
 ///
@@ -288,6 +352,28 @@ pub fn display<T: fmt::Display>(value: &T) -> DisplayValue<'_> {
 }
 
 /// Makes any type that prints with `{:?}` usable as a log field.
+///
+/// **Redaction does not look inside the text.** A sink hides a field by
+/// its key, and a [`Secret`](crate::Secret) by its type. The `Debug`
+/// text of a struct is copied into the line as it is: a field of that
+/// struct named `password` is printed, with its value. Only a member
+/// that is itself a `Secret` prints as `Secret([redacted])`, because
+/// that is what its own `Debug` writes.
+///
+/// ```
+/// use xbase::Secret;
+///
+/// #[derive(Debug)]
+/// struct Login {
+///     key: Secret<String>,
+///     password: String,
+/// }
+///
+/// let login = Login { key: Secret::new("k".into()), password: "PLAIN".into() };
+/// let text = format!("{:?}", login);
+/// assert!(text.contains("Secret([redacted])"));
+/// assert!(text.contains("PLAIN")); // logged under `login = debug(&login)`
+/// ```
 ///
 /// # Examples
 ///

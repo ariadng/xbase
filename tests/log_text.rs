@@ -19,6 +19,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use common::text_line::{TextLine, Token, is_bare_char, is_key_char, parse_text_line};
 use common::{Rng, first_unsafe_char};
 use xbase::log::{Field, Level, LevelFilter, Logger, MemorySink, TextSink, ToValue, Value};
 
@@ -95,159 +96,6 @@ fn check_line(line: &str) {
         "raw unsafe character in {line:?}"
     );
     assert!(line.len() <= 65_536, "line of {} bytes", line.len());
-}
-
-/// One value of a text line as it was read back.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Token {
-    text: String,
-    quoted: bool,
-}
-
-impl Token {
-    fn bare(text: &str) -> Token {
-        Token {
-            text: text.to_string(),
-            quoted: false,
-        }
-    }
-
-    fn quoted(text: &str) -> Token {
-        Token {
-            text: text.to_string(),
-            quoted: true,
-        }
-    }
-}
-
-/// A text line read back.
-#[derive(Debug)]
-struct TextLine {
-    time: Option<String>,
-    level: String,
-    target: Token,
-    message: Token,
-    fields: Vec<(String, Token)>,
-}
-
-impl TextLine {
-    fn get(&self, key: &str) -> Option<&Token> {
-        self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
-    }
-}
-
-fn is_bare_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "_.:/@+-".contains(c)
-}
-
-fn is_key_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "_.-".contains(c)
-}
-
-/// Reads one value at the start of `rest`: quoted, or bare. Gives the
-/// value and what follows it.
-fn read_token(rest: &str) -> Result<(Token, &str), String> {
-    if let Some(inner) = rest.strip_prefix('"') {
-        let mut text = String::new();
-        let mut chars = inner.char_indices();
-        while let Some((at, c)) = chars.next() {
-            match c {
-                '"' => {
-                    let token = Token { text, quoted: true };
-                    return Ok((token, &inner[at + 1..]));
-                }
-                '\\' => match chars.next().map(|(_, c)| c) {
-                    Some('n') => text.push('\n'),
-                    Some('r') => text.push('\r'),
-                    Some('t') => text.push('\t'),
-                    Some('\\') => text.push('\\'),
-                    Some('"') => text.push('"'),
-                    Some('u') => {
-                        if chars.next().map(|(_, c)| c) != Some('{') {
-                            return Err("\\u without {".to_string());
-                        }
-                        let mut hex = String::new();
-                        loop {
-                            match chars.next().map(|(_, c)| c) {
-                                Some('}') => break,
-                                Some(c) if c.is_ascii_hexdigit() && !c.is_ascii_uppercase() => {
-                                    hex.push(c)
-                                }
-                                other => return Err(format!("bad \\u escape: {other:?}")),
-                            }
-                        }
-                        let code = u32::from_str_radix(&hex, 16).map_err(|e| e.to_string())?;
-                        text.push(char::from_u32(code).ok_or("not a character")?);
-                    }
-                    other => return Err(format!("unknown escape {other:?}")),
-                },
-                c => text.push(c),
-            }
-        }
-        return Err("a quote is never closed".to_string());
-    }
-    if let Some(after) = rest.strip_prefix("[redacted]") {
-        return Ok((Token::bare("[redacted]"), after));
-    }
-    let end = rest.find(|c| !is_bare_char(c)).unwrap_or(rest.len());
-    if end == 0 {
-        return Err(format!("no value at {rest:?}"));
-    }
-    Ok((Token::bare(&rest[..end]), &rest[end..]))
-}
-
-/// Reads a whole text line, strictly. Anything the format does not
-/// allow is an error.
-fn parse_text_line(line: &str, with_time: bool) -> Result<TextLine, String> {
-    let mut rest = line.strip_suffix('\n').ok_or("no line break")?;
-    let mut time = None;
-    if with_time {
-        let stamp = rest.get(..24).ok_or("too short for a time")?;
-        rest = rest[24..]
-            .strip_prefix(' ')
-            .ok_or("no space after the time")?;
-        time = Some(stamp.to_string());
-    }
-    let level = rest.get(..5).ok_or("too short for a level")?.to_string();
-    if !["TRACE", "DEBUG", "INFO ", "WARN ", "ERROR"].contains(&level.as_str()) {
-        return Err(format!("bad level {level:?}"));
-    }
-    rest = rest[5..]
-        .strip_prefix(' ')
-        .ok_or("no space after the level")?;
-    let (target, after) = read_token(rest)?;
-    rest = after.strip_prefix(' ').ok_or("no space after the target")?;
-    let (message, after) = read_token(rest)?;
-    if !message.quoted {
-        return Err("the message is not quoted".to_string());
-    }
-    rest = after;
-    let mut fields = Vec::new();
-    let mut seen = HashSet::new();
-    while !rest.is_empty() {
-        rest = rest.strip_prefix(' ').ok_or("no space before a field")?;
-        let end = rest.find('=').ok_or("a field without =")?;
-        let key = &rest[..end];
-        if key.is_empty() || !key.chars().all(is_key_char) {
-            return Err(format!("bad key {key:?}"));
-        }
-        if key.len() > 64 {
-            return Err(format!("a key of {} bytes", key.len()));
-        }
-        if !seen.insert(key.to_string()) {
-            return Err(format!("the key {key:?} is there twice"));
-        }
-        let (value, after) = read_token(&rest[end + 1..])?;
-        fields.push((key.to_string(), value));
-        rest = after;
-    }
-    Ok(TextLine {
-        time,
-        level,
-        target,
-        message,
-        fields,
-    })
 }
 
 fn parsed(line: &str) -> TextLine {
@@ -562,9 +410,9 @@ fn every_place_is_escaped(c: char) {
     assert_eq!(read.fields[0], (key, Token::quoted(&s)));
     assert_eq!(read.get("d"), Some(&Token::quoted(&s)));
     assert_eq!(read.get("g"), Some(&Token::quoted(&s)));
-    // An error of xbase escapes its own text; the line escapes the
-    // backslash of that once more.
-    assert_eq!(read.get("own"), Some(&Token::quoted(&own.to_string())));
+    // The message of an error of xbase is escaped once, like every
+    // other text (the double escape of the wave 1 review).
+    assert_eq!(read.get("own"), Some(&Token::quoted(&s)));
     assert_eq!(
         read.get("foreign"),
         Some(&Token::quoted(&format!("{s}: {s}")))
@@ -1235,7 +1083,7 @@ impl Kept {
             Kept::Str(s) | Kept::Display(s) => shown(s),
             Kept::Bytes(b) => shown(&b.iter().map(|b| format!("{b:02x}")).collect::<String>()),
             Kept::Debug(s) => shown(&format!("{s:?}")),
-            Kept::OwnError(e) => shown(&e.to_string()),
+            Kept::OwnError(e) => shown(e.message()),
             Kept::ForeignError(e) => {
                 shown(&format!("{}: {}", e.text, e.cause.as_ref().unwrap().text))
             }
@@ -1246,7 +1094,9 @@ impl Kept {
 
 /// The redaction rule, written apart from the library.
 fn hidden_by_key(key: &str) -> bool {
-    let folded = key.to_lowercase().replace(['-', '.', ' '], "_");
+    // Finding B11 of the wave 1 review: the separators are taken out,
+    // of the key and of the words, so camel case is caught too.
+    let folded = key.to_lowercase().replace(['-', '.', ' ', '_'], "");
     [
         "password",
         "passwd",
@@ -1261,7 +1111,7 @@ fn hidden_by_key(key: &str) -> bool {
         "session",
     ]
     .iter()
-    .any(|word| folded.contains(word))
+    .any(|word| folded.contains(&word.replace('_', "")))
 }
 
 fn random_key(rng: &mut Rng) -> String {
@@ -1342,4 +1192,131 @@ fn random_records_give_one_well_formed_line_that_reads_back() {
         }
         assert_eq!(read.fields, expected, "case {case}: {line:?}");
     }
+}
+
+// ---------------------------------------------------------------------
+// Findings of the wave 1 review (docs/review/wave1-errors-logging.md).
+// ---------------------------------------------------------------------
+
+#[test]
+fn an_f32_is_printed_in_its_own_shortest_form() {
+    // G66 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // G19, and finding B7 of the wave 1 review: `0.1f32` was printed as
+    // `0.10000000149011612`, the digits of the nearest `f64`.
+    let rest = fields_of(&[
+        Field::new("a", 0.1f32.to_value()),
+        Field::new("b", 1.5f32.to_value()),
+        Field::new("c", (-0.0f32).to_value()),
+        Field::new("d", f32::MAX.to_value()),
+        Field::new("e", f32::from_bits(1).to_value()),
+        Field::new("f", 16_777_217.0f32.to_value()),
+        Field::new("g", f32::NAN.to_value()),
+        Field::new("h", f32::INFINITY.to_value()),
+        Field::new("i", f32::NEG_INFINITY.to_value()),
+        Field::new("j", Some(0.3f32).to_value()),
+        Field::new("k", Value::F32(2.5)),
+    ]);
+    assert_eq!(
+        rest,
+        "a=0.1 b=1.5 c=-0.0 d=3.4028235e38 e=1e-45 f=16777216.0 g=NaN h=inf i=-inf j=0.3 k=2.5"
+    );
+    // Each reads back as the same `f32`.
+    for value in [
+        0.1f32,
+        1.5,
+        f32::MAX,
+        f32::MIN_POSITIVE,
+        1.0e-10,
+        123_456.79,
+    ] {
+        let rest = fields_of(&[Field::new("x", value.to_value())]);
+        let read: f32 = rest.strip_prefix("x=").unwrap().parse().unwrap();
+        assert_eq!(read.to_bits(), value.to_bits(), "{rest}");
+    }
+    // An `f64` is as before.
+    assert_eq!(fields_of(&[Field::new("x", 0.1f64.to_value())]), "x=0.1");
+    assert_eq!(
+        fields_of(&[Field::new("x", f64::from(0.1f32).to_value())]),
+        "x=0.10000000149011612"
+    );
+}
+
+#[test]
+fn a_display_value_can_be_made_inside_the_field() {
+    // G67 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // Finding B8 of the wave 1 review: `display(&x).to_value()` borrows
+    // from the wrapper, a temporary, so this array did not compile.
+    use xbase::log::{debug, display};
+    let addr = std::net::Ipv4Addr::LOCALHOST;
+    let list = vec![1, 2];
+    let fields = [
+        Field::new("addr", display(&addr).into_value()),
+        Field::new("list", debug(&list).into_value()),
+        Field::new("from", Value::from(display(&addr))),
+        Field::new("from_debug", debug(&list).into()),
+    ];
+    assert_eq!(
+        fields_of(&fields),
+        "addr=127.0.0.1 list=\"[1, 2]\" from=127.0.0.1 from_debug=\"[1, 2]\""
+    );
+}
+
+#[test]
+fn the_text_of_an_xbase_error_is_escaped_once() {
+    // G70 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // G8, G21, and the "known double escape" of the wave 1 review: the
+    // error escaped its own `Display` output and the line escaped the
+    // backslashes of that again, so `a\nb` read back as `a\\nb`.
+    let low = xbase::Error::invalid_input("app.c.d", "low\tpart \"q\" \\");
+    let error = xbase::Error::internal("app.x.y", "a\nb")
+        .context("frame\r")
+        .with_source(low);
+    let line = text(&"m", &[Field::new("error", error.to_value())]);
+    assert_eq!(
+        line,
+        "INFO  t \"m\" error=\"frame\\r: a\\nb: low\\tpart \\\"q\\\" \\\\\"\n"
+    );
+    let read = parsed(&line);
+    assert_eq!(
+        read.get("error"),
+        Some(&Token::quoted("frame\r: a\nb: low\tpart \"q\" \\"))
+    );
+    // Frames dropped at the cap are still counted in the text.
+    let mut error = xbase::Error::internal("app.x.y", "m");
+    for _ in 0..34 {
+        error = error.context("f");
+    }
+    let rest = fields_of(&[Field::new("error", error.to_value())]);
+    assert!(rest.ends_with(": f: m (2 more)\""), "{rest}");
+}
+
+#[test]
+fn an_error_converted_from_std_says_its_text_once() {
+    // G70 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // Finding B13 of the wave 1 review: as a field it read `x: x`.
+    let converted = xbase::Error::from(std::io::Error::other("x"));
+    assert_eq!(
+        fields_of(&[Field::new("error", converted.to_value())]),
+        "error=x"
+    );
+    let with_frame =
+        xbase::Error::from(std::io::Error::other("the disk is full")).context("saving");
+    assert_eq!(
+        fields_of(&[Field::new("error", with_frame.to_value())]),
+        "error=\"saving: the disk is full\""
+    );
+    // Below another error, and with a cause of its own below it.
+    let inner = xbase::Error::internal("app.a.b", "inner").with_source(Foreign::chain(&["root"]));
+    let converted = xbase::Error::from(std::io::Error::other(inner));
+    let top = xbase::Error::internal("app.x.y", "top").with_source(converted);
+    assert_eq!(
+        fields_of(&[Field::new("error", top.to_value())]),
+        "error=\"top: inner: root\""
+    );
+    // A cause set by hand is always written, also with the same text.
+    let same = xbase::Error::internal("app.x.y", "same").with_source(Foreign::chain(&["same"]));
+    assert_eq!(
+        fields_of(&[Field::new("error", same.to_value())]),
+        "error=\"same: same\""
+    );
 }

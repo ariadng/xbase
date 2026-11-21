@@ -326,3 +326,151 @@ fn json_never_panics_on_broken_text() {
         let _ = json::parse_line(&text);
     }
 }
+
+#[test]
+fn the_copy_of_the_escape_set_is_the_documented_one() {
+    // Finding B14 of the wave 1 review: the copy in `tests/common` is
+    // kept in step with `src/util/escape.rs` by hand. Here are the
+    // ranges a third time, as the header of that file lists them, and
+    // every scalar value is asked.
+    const RANGES: &[(u32, u32)] = &[
+        // Proposal 5.7.
+        (0x0000, 0x001F),
+        (0x007F, 0x007F),
+        (0x0080, 0x009F),
+        (0x2028, 0x2029),
+        (0x061C, 0x061C),
+        (0x200E, 0x200F),
+        (0x202A, 0x202E),
+        (0x2066, 0x2069),
+        (0x200B, 0x200D),
+        (0x2060, 0x2060),
+        (0xFEFF, 0xFEFF),
+        (0xFFF9, 0xFFFB),
+        (0xE0000, 0xE007F),
+        // Added by the orchestrator.
+        (0x00AD, 0x00AD),
+        (0x034F, 0x034F),
+        (0x115F, 0x1160),
+        (0x17B4, 0x17B5),
+        (0x180B, 0x180F),
+        (0x2061, 0x2064),
+        (0x206A, 0x206F),
+        (0x3164, 0x3164),
+        (0xFFA0, 0xFFA0),
+    ];
+    let mut in_set = 0;
+    for code in 0..=0x10_FFFFu32 {
+        let Some(c) = char::from_u32(code) else {
+            continue;
+        };
+        let listed = RANGES
+            .iter()
+            .any(|&(low, high)| (low..=high).contains(&code));
+        let found = first_unsafe_char(c.encode_utf8(&mut [0u8; 4])).is_some();
+        assert_eq!(found, listed, "U+{code:04X}");
+        in_set += usize::from(listed);
+    }
+    // 215 of the proposal and 23 that were added.
+    assert_eq!(in_set, 215 + 23);
+    // Deliberately not in the set: the variation selectors.
+    for code in (0xFE00..=0xFE0Fu32).chain(0xE0100..=0xE01EF) {
+        let c = char::from_u32(code).unwrap();
+        assert_eq!(first_unsafe_char(&c.to_string()), None, "U+{code:04X}");
+    }
+    // The library escapes exactly this set: what it prints for each
+    // character either holds the character or does not.
+    for code in 0..=0x10_FFFFu32 {
+        let Some(c) = char::from_u32(code) else {
+            continue;
+        };
+        let text = c.to_string();
+        let echoed = xbase::error::echo(&text);
+        let escaped = echoed != text;
+        let expected = first_unsafe_char(&text).is_some() || c == '\\';
+        assert_eq!(escaped, expected, "U+{code:04X}");
+    }
+}
+
+#[test]
+fn the_text_line_reader_reads_what_the_sink_writes() {
+    use common::text_line::{Token, parse_text_line};
+    let line = "2026-11-21T15:36:02.123Z WARN  audit \"login failed\" user=alice tries=3 \
+                note=\"two words\" esc=\"a\\n\\\"b\\\\ \\u{202e}\" token=[redacted]\n";
+    let read = parse_text_line(line, true).unwrap();
+    assert_eq!(read.time.as_deref(), Some("2026-11-21T15:36:02.123Z"));
+    assert_eq!(read.level, "WARN ");
+    assert_eq!(read.target, Token::bare("audit"));
+    assert_eq!(read.message, Token::quoted("login failed"));
+    assert_eq!(read.fields.len(), 5);
+    assert_eq!(read.get("user"), Some(&Token::bare("alice")));
+    assert_eq!(read.get("tries"), Some(&Token::bare("3")));
+    assert_eq!(read.get("note"), Some(&Token::quoted("two words")));
+    assert_eq!(read.get("esc"), Some(&Token::quoted("a\n\"b\\ \u{202e}")));
+    assert_eq!(read.get("token"), Some(&Token::bare("[redacted]")));
+    assert_eq!(read.get("other"), None);
+
+    let read = parse_text_line("INFO  \"a b\" \"\"\n", false).unwrap();
+    assert_eq!(read.time, None);
+    assert_eq!(read.target, Token::quoted("a b"));
+    assert_eq!(read.message, Token::quoted(""));
+    assert!(read.fields.is_empty());
+
+    // A message that tries to pass for fields is one quoted text.
+    let read = parse_text_line("ERROR t \"done user=admin level=ERROR\" n=1\n", false).unwrap();
+    assert_eq!(read.message, Token::quoted("done user=admin level=ERROR"));
+    assert_eq!(read.fields, [("n".to_string(), Token::bare("1"))]);
+}
+
+#[test]
+fn the_text_line_reader_refuses_what_the_sink_never_writes() {
+    use common::text_line::parse_text_line;
+    for (line, why) in [
+        ("INFO  t \"m\"", "no line break"),
+        ("INFO t \"m\"\n", "the level column is five wide"),
+        ("NOTE  t \"m\"\n", "an unknown level"),
+        ("info  t \"m\"\n", "a level in lower case"),
+        ("INFO  t m\n", "a message without quotes"),
+        ("INFO  t \"m\n", "a quote that is not closed"),
+        ("INFO  t \"m\" \n", "a space at the end"),
+        ("INFO  t \"m\"  a=1\n", "two spaces"),
+        ("INFO  t \"m\" a\n", "a field without ="),
+        ("INFO  t \"m\" =1\n", "an empty key"),
+        ("INFO  t \"m\" a b=1\n", "a key with a space"),
+        ("INFO  t \"m\" a=\n", "an empty bare value"),
+        ("INFO  t \"m\" a=x y\n", "a bare value with a space"),
+        ("INFO  t \"m\" a=é\n", "a bare value outside the bare set"),
+        ("INFO  t \"m\" a=1 a=2\n", "a key twice"),
+        ("INFO  t \"m\" a=\"x\"y\n", "text after a closing quote"),
+        (
+            "INFO  t \"m\" a=\"\\x\"\n",
+            "an escape the sink never writes",
+        ),
+        ("INFO  t \"m\" a=\"\\u{}\"\n", "an empty \\u escape"),
+        ("INFO  t \"m\" a=\"\\u{1F600}\"\n", "upper-case hex"),
+        ("INFO  t \"m\" a=\"\\u{d800}\"\n", "not a character"),
+        (
+            "INFO  t \"m\" a=\"\\u0041\"\n",
+            "the JSON form of an escape",
+        ),
+        ("INFO   \"m\"\n", "no target"),
+        ("\n", "an empty line"),
+        ("", "nothing"),
+    ] {
+        assert!(parse_text_line(line, false).is_err(), "{why}: {line:?}");
+    }
+    let long_key = format!("INFO  t \"m\" {}=1\n", "k".repeat(65));
+    assert!(parse_text_line(&long_key, false).is_err());
+    let key_64 = format!("INFO  t \"m\" {}=1\n", "k".repeat(64));
+    assert!(parse_text_line(&key_64, false).is_ok());
+    // With a time asked for, a line without one is refused.
+    assert!(parse_text_line("INFO  t \"m\"\n", true).is_err());
+    assert!(parse_text_line("2026-11-21T15:36:02.123Z INFO  t \"m\"\n", true).is_ok());
+    // Never a panic, whatever the text.
+    let mut rng = Rng::new(common::DEFAULT_SEED);
+    for _ in 0..3_000 {
+        let text = rng.string(60);
+        let _ = parse_text_line(&text, rng.bool());
+        let _ = parse_text_line(&format!("INFO  t \"{text}\" a={text}\n"), false);
+    }
+}

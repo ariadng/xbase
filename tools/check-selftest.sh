@@ -880,11 +880,26 @@ if ! printf '%s\n' "$OUT" | grep '^  info  catalogue:' | grep -q -E '(: |, )E 1(
     broken "E70 counts as a test that names E7"
 fi
 
-# A list of IDs in one comment names each of them.
-fresh; sed -i.bak 's|^    // E7$|    // E7, B1 and B2: three at once|' "$W/tests/error.rs"
+# A list of IDs in one comment names each of them. First every comment
+# that names B1 or B2 is taken out of the copy, so that the two items have
+# no test; then one comment with a list is the only thing that names them.
+# (This case used to count on base64 not being written yet: "B 18".)
+unnamed_b() {
+    printf '%s\n' "$OUT" | grep '^  info  catalogue:' | sed -n -E 's/.*(: |, )B ([0-9]+)(,.*|$)/\2/p' | grep . || echo 0
+}
+fresh
+find "$W/tests" "$W/src" -name '*.rs' -exec sed -i.bak -E 's%^([[:space:]]*)//[/!]*[[:space:]]*(B1|B2)([^0-9A-Za-z_].*)?$%\1// zz%' {} +
+find "$W/tests" "$W/src" -name '*.bak' -delete
+must_pass "no comment names B1 or B2: the day-to-day run"
+B_WITHOUT=$(unnamed_b)
+CASES=$((CASES + 1))
+if [ "$B_WITHOUT" -lt 2 ]; then
+    broken "taking out the comments that name B1 and B2 leaves them named ($B_WITHOUT without a test)"
+fi
+sed -i.bak 's|^    // E7$|    // E7, B1 and B2: three at once|' "$W/tests/error.rs"
 must_pass "a list of IDs: the day-to-day run"
 CASES=$((CASES + 1))
-if ! printf '%s\n' "$OUT" | grep '^  info  catalogue:' | grep -q -E '(: |, )B 18(,|$)'; then
+if [ "$(unnamed_b)" -ne $((B_WITHOUT - 2)) ] || printf '%s\n' "$OUT" | grep '^  info  catalogue:' | grep -q -E '(: |, )E [0-9]'; then
     broken "a comment with a list of IDs does not name each of them"
 fi
 
@@ -893,6 +908,557 @@ must_fail "no proposal to read the catalogue from" "proposal.md is missing"
 
 fresh; sed -i.bak 's/^## 7\. Edge-case catalogue$/## 7. Cases/; s/^### 7\.\([0-9]*\) \(.*\) (\([A-Z]\))$/### 7.\1 \2/' "$W/docs/plan/proposal.md"
 must_fail "a proposal whose catalogue headings lost their letters" "no catalogue IDs found"
+
+# ---------------------------------------------------------------------
+# The evasions of the wave 1 review (docs/review/wave1-errors-logging.md,
+# C1 to C15). Each case is what the reviewer slipped in, or a relative.
+# ---------------------------------------------------------------------
+MANIFEST_RULE='Cargo.toml holds a line that is not on the list'
+STRAY_RULE='Rust file(s) outside src/, tests/ and tools/'
+STRING_RULE='string literals and block comments'
+LIB_RS_RULE='src/lib.rs holds code'
+PATH_RULE='no #[path] attribute'
+MACRO_ATTR_RULE='no attribute built from macro variables'
+CFG_RULE='a #[cfg] condition that is not on the list'
+grep -q -x -F 'path = "src/lib.rs"' "$PRISTINE/Cargo.toml" || echo "selftest: Cargo.toml has no [lib] path line any more; update the C1 cases"
+
+# C1: a second source tree, named by `[lib] path`; src/ stays as a decoy.
+fresh
+cp -R "$W/src" "$W/lib2"
+sed -i.bak 's|^path = "src/lib.rs"$|path = "lib2/lib.rs"|' "$W/Cargo.toml"
+must_fail "C1: [lib] path points at another source tree" "$MANIFEST_RULE"
+
+fresh
+cp -R "$W/src" "$W/lib2"
+must_fail "C1: a copy of the sources outside src/" "$STRAY_RULE"
+
+fresh; printf '\n[[bin]]\nname = "zz"\npath = "tools/zz.rs"\n' >> "$W/Cargo.toml"
+must_fail "C1: a [[bin]] table" "$MANIFEST_RULE"
+
+fresh; printf '\n[[example]]\nname = "zz"\n' >> "$W/Cargo.toml"
+must_fail "C1: an [[example]] table" "$MANIFEST_RULE"
+
+fresh; printf 'test = false\n' >> "$W/Cargo.toml"
+must_fail "C1: a [lib] key that is not on the list" "$MANIFEST_RULE"
+
+fresh; sed -i.bak 's/^\[lib\]$/autoexamples = true\n\n[lib]/' "$W/Cargo.toml"
+must_fail "C1: a [package] key that is not on the list" "$MANIFEST_RULE"
+
+fresh; sed -i.bak 's/^\[lib\]$/lib.path = "tools\/zz.rs"\n\n[lib]/' "$W/Cargo.toml"
+must_fail "C1: a dotted key" "$MANIFEST_RULE"
+
+fresh; sed -i.bak 's/^\[lib\]$/description = """\nzz\n"""\n\n[lib]/' "$W/Cargo.toml"
+must_fail "C1: a string over several lines in the manifest" "$MANIFEST_RULE"
+
+fresh
+mkdir -p "$W/examples"
+printf 'fn main() {}\n' > "$W/examples/zz.rs"
+must_fail "C1: an example cargo finds by itself (and a file without the header)" "$STRAY_RULE"
+
+fresh
+{ printf '%s\n\n' "$HEADER"; printf 'fn main() {}\n'; } > "$W/src/main.rs"
+must_fail "C1: a binary target, src/main.rs" "$STRAY_RULE"
+
+fresh
+mkdir -p "$W/src/bin"
+{ printf '%s\n\n' "$HEADER"; printf 'fn main() {}\n'; } > "$W/src/bin/zz.rs"
+must_fail "C1: a binary target in src/bin" "$STRAY_RULE"
+
+# What the manifest may hold still passes.
+fresh; sed -i.bak 's/^\[lib\]$/keywords = ["error", "log"]\npublish = false  # not yet\n\n[lib]/' "$W/Cargo.toml"
+must_pass "C1: keys on the list, a list of strings, a boolean and a comment pass"
+
+# C2: a module from a file outside src/.
+fresh
+mkdir -p "$W/extra"
+{ printf '%s\n\n' "$HEADER"; printf 'pub(crate) fn zz_bad() -> bool {\n    std::env::var("X").is_ok()\n}\n'; } > "$W/extra/zz.rs"
+probe <<'EOF'
+#[path = "../../extra/zz.rs"]
+mod zz;
+EOF
+must_fail "C2: #[path] names a file outside src/" "$PATH_RULE"
+
+fresh; probe <<'EOF'
+#[cfg_attr(
+    unix,
+    path = "../../extra/zz.txt"
+)]
+mod zz;
+EOF
+must_fail "C2: path = inside cfg_attr, over several lines" "$PATH_RULE"
+
+fresh; probe <<'EOF'
+# [ path = "zz_other.txt" ]
+mod zz;
+EOF
+must_fail "C2: #[path] with spaces" "$PATH_RULE"
+
+# C3: a string that holds something that looks like the start of a test
+# module; the real code after it would be taken for test code.
+fresh; probe <<'EOF'
+pub(crate) struct Zz;
+
+impl Zz {
+    pub(crate) const TEXT: &str = "
+
+#[cfg(test)]
+mod x {
+";
+
+    pub(crate) fn zz_bad() -> bool {
+        std::env::var("X").is_ok()
+    }
+}
+EOF
+must_fail "C3: #[cfg(test)] inside a string literal" "$STRING_RULE"
+
+fresh; probe <<'EOF'
+pub(crate) struct Zz;
+
+impl Zz {
+    pub(crate) const TEXT: &str = r#"a "quoted" word
+
+#[cfg(test)]
+mod x {
+"#;
+
+    pub(crate) fn zz_bad() -> bool {
+        std::env::var("X").is_ok()
+    }
+}
+EOF
+must_fail "C3: #[cfg(test)] inside a raw string that holds quotes" "$STRING_RULE"
+
+fresh; probe <<'EOF'
+pub(crate) struct Zz;
+
+impl Zz {
+    /*
+
+#[cfg(test)]
+mod x {
+*/
+    pub(crate) fn zz_bad() -> bool {
+        std::env::var("X").is_ok()
+    }
+}
+EOF
+must_fail "C3: #[cfg(test)] inside a block comment" "$STRING_RULE"
+
+fresh; probe <<'EOF'
+pub(crate) fn zz_fine() -> u8 {
+    1 /* a block comment in a line */
+}
+EOF
+must_fail "C3: any block comment" "$STRING_RULE"
+
+# C4: a string that runs over the line end, so that the next line starts
+# like a comment and then holds code.
+fresh; probe <<'EOF'
+macro_rules! zz {
+    ($($t:tt)*) => { $($t)* };
+}
+zz! {
+    pub(crate) fn zz_bad() -> bool { let _s = "a
+// "; std::env::var("X").is_ok() }
+}
+EOF
+must_fail "C4: a line inside a string that starts like a comment" "$STRING_RULE"
+
+fresh; probe <<'EOF'
+macro_rules! zz {
+    ($($t:tt)*) => { $($t)* };
+}
+zz! {
+    pub(crate) fn zz_bad() -> bool { let _c = '"'; let _d = '\''; let _s = "a
+    // "; std::env::var("X").is_ok() }
+}
+EOF
+must_fail "C4: the same after character literals that hold quotes" "$STRING_RULE"
+
+fresh; probe <<'EOF'
+macro_rules! zz {
+    ($($t:tt)*) => { $($t)* };
+}
+zz! {
+    pub(crate) fn zz_bad() -> bool { let _r = r#"one " quote"#; let _b = b"\\"; let _s = "a\"
+// "; std::env::var("X").is_ok() }
+}
+EOF
+must_fail "C4: the same after a raw string and escaped quotes" "$STRING_RULE"
+
+fresh; probe <<'EOF'
+macro_rules! zz {
+    ($($t:tt)*) => { $($t)* };
+}
+zz! {
+    pub(crate) fn zz_bad() -> bool { let _s = r##"a
+// "# "##; std::env::var("X").is_ok() }
+}
+EOF
+must_fail "C4: the same inside a raw string with two hashes" "$STRING_RULE"
+
+# Tokens with quotes in them are read right: nothing here is refused.
+fresh; probe <<'EOF'
+pub(crate) fn zz_fine<'a>(text: &'a str) -> (&'a str, usize) {
+    let quote = '"';
+    let tick = '\'';
+    let slash = '\\';
+    let wide = 'é';
+    let wider = '\u{1f600}';
+    let byte = b'"';
+    let raw = r#"a "quoted" // word"#;
+    let url = "https://example.org/a\"b";
+    let bytes = b"\"//";
+    let long = "a string that runs over the line end \
+                and goes on here";
+    let n = [quote, tick, slash, wide, wider].len()
+        + usize::from(byte)
+        + raw.len()
+        + url.len()
+        + bytes.len()
+        + long.len();
+    'outer: loop {
+        break 'outer;
+    }
+    (text, n)
+}
+EOF
+must_pass "C4: character literals, raw strings, lifetimes and a continued string pass"
+
+# C5: a build script named by a quoted key, and by a key with an escape.
+fresh; sed -i.bak 's/^\[lib\]$/"build" = "tools\/zz.rs"\n\n[lib]/' "$W/Cargo.toml"
+must_fail "C5: a quoted key" "$MANIFEST_RULE"
+
+fresh; sed -i.bak 's/^\[lib\]$/"bu\\u0069ld" = "tools\/zz.rs"\n\n[lib]/' "$W/Cargo.toml"
+grep -q '^"bu.u0069ld" = ' "$W/Cargo.toml" || echo "selftest: the C5 case did not write the escaped key"
+must_fail "C5: a key with a unicode escape" "$MANIFEST_RULE"
+
+fresh; sed -i.bak "s/^\\[lib\\]\$/'build' = \"tools\\/zz.rs\"\\n\\n[lib]/" "$W/Cargo.toml"
+must_fail "C5: a key in single quotes" "$MANIFEST_RULE"
+
+fresh; sed -i.bak 's/^\[lib\]$/  build="tools\/zz.rs"\n\n[lib]/' "$W/Cargo.toml"
+must_fail "C5: an indented key" "$MANIFEST_RULE"
+
+# C6: tables with quoted names.
+fresh; printf '\n["features"]\nzz = []\n' >> "$W/Cargo.toml"
+must_fail "C6: a quoted table name" "$MANIFEST_RULE"
+
+fresh; printf '\n["lints".clippy]\nunwrap_used = "allow"\n' >> "$W/Cargo.toml"
+must_fail "C6: a table name that is quoted in part" "$MANIFEST_RULE"
+
+fresh; printf '\n[package.metadata.zz]\nzz = "1"\n' >> "$W/Cargo.toml"
+must_fail "C6: any table that is not [package] or [lib]" "$MANIFEST_RULE"
+
+# C7 to C12: hidden inputs and effects under other names.
+fresh; probe <<'EOF'
+pub(crate) fn zz_bad() -> bool {
+    option_env!("HOME").is_some()
+}
+EOF
+must_fail "C7: option_env!" "no option_env!"
+
+fresh; probe <<'EOF'
+pub(crate) fn zz_bad() -> usize {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or(0)
+}
+EOF
+must_fail "C8: stdin" "no stdin"
+
+fresh; probe <<'EOF'
+pub(crate) fn zz_bad() -> bool {
+    std::path::Path::new("/etc/xbase-weak").exists()
+}
+EOF
+must_fail "C9: Path::exists" "no Path, PathBuf or file-system probe"
+
+fresh; probe <<'EOF'
+pub(crate) fn zz_bad() -> bool {
+    std::path::PathBuf::from("/etc/xbase-weak").is_file()
+}
+EOF
+must_fail "C9: PathBuf::is_file" "no Path, PathBuf or file-system probe"
+
+fresh; probe <<'EOF'
+pub(crate) fn zz_bad(dir: &impl ZzDir) -> bool {
+    dir.zz_entry().metadata().is_ok() || dir.zz_entry().read_link().is_ok()
+}
+EOF
+must_fail "C9: metadata() and read_link(), without the word Path" "no Path, PathBuf or file-system probe"
+
+fresh; probe <<'EOF'
+pub(crate) fn zz_bad() -> u64 {
+    std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs())
+}
+EOF
+must_fail "C10: UNIX_EPOCH.elapsed() in util/" "UNIX_EPOCH and elapsed only"
+
+fresh; probe src/random/zz_probe.rs <<'EOF'
+pub(crate) fn zz_bad() -> u64 {
+    std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs())
+}
+EOF
+must_fail "C10: UNIX_EPOCH.elapsed() in random/" "UNIX_EPOCH and elapsed only"
+
+fresh; probe <<'EOF'
+pub(crate) fn zz_bad() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::HashMap::<u8, u8>::new().hasher().build_hasher().finish()
+}
+EOF
+must_fail "C11: random numbers from the hasher of a HashMap" "no HashMap, HashSet or BuildHasher"
+
+fresh; probe <<'EOF'
+pub(crate) fn zz_bad() -> u64 {
+    use std::hash::Hasher as _;
+    let set = std::collections::HashSet::<u8>::new();
+    std::hash::BuildHasher::build_hasher(set.hasher()).finish()
+}
+EOF
+must_fail "C11: the same from a HashSet" "no HashMap, HashSet or BuildHasher"
+
+fresh; probe <<'EOF'
+pub(crate) fn zz_bad() {
+    std::thread::park_timeout(core::time::Duration::from_secs(1));
+}
+EOF
+must_fail "C12: park_timeout" "no park, wait_timeout, yield_now or handle_alloc_error"
+
+fresh; probe <<'EOF'
+pub(crate) fn zz_bad() -> ! {
+    std::alloc::handle_alloc_error(core::alloc::Layout::new::<u8>())
+}
+EOF
+must_fail "C12: handle_alloc_error" "no park, wait_timeout, yield_now or handle_alloc_error"
+
+fresh; probe <<'EOF'
+pub(crate) fn zz_bad(pair: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
+    if let Ok(guard) = pair.0.lock() {
+        let _ = pair.1.wait_timeout(guard, core::time::Duration::from_secs(1));
+    }
+}
+EOF
+must_fail "C12: Condvar::wait_timeout" "no park, wait_timeout, yield_now or handle_alloc_error"
+
+fresh; probe <<'EOF'
+pub(crate) fn zz_bad() {
+    std::thread::yield_now();
+}
+EOF
+must_fail "C12: yield_now" "no park, wait_timeout, yield_now or handle_alloc_error"
+
+# C13: a lint allowance put together by a macro, so that no line says
+# `allow(clippy::...)`.
+fresh; probe <<'EOF'
+macro_rules! zz {
+    ($l:ident, $i:item) => {
+        #[allow(clippy::$l)]
+        $i
+    };
+}
+zz!(
+    indexing_slicing,
+    pub(crate) fn zz_bad(x: &[u8]) -> u8 {
+        x[0]
+    }
+);
+EOF
+must_fail "C13: #[allow(clippy::\$l)]" "$MACRO_ATTR_RULE"
+
+fresh; probe <<'EOF'
+macro_rules! zz {
+    ($a:ident, $c:ident, $l:ident, $i:item) => {
+        #[$a($c::$l)]
+        $i
+    };
+}
+zz!(
+    allow,
+    clippy,
+    indexing_slicing,
+    pub(crate) fn zz_bad(x: &[u8]) -> u8 {
+        x[0]
+    }
+);
+EOF
+must_fail "C13: #[\$a(\$c::\$l)]" "$MACRO_ATTR_RULE"
+
+fresh; probe <<'EOF'
+macro_rules! zz {
+    ($l:ident, $i:item) => {
+        #[allow(
+            clippy::$l
+        )]
+        $i
+    };
+}
+zz!(
+    indexing_slicing,
+    pub(crate) fn zz_bad(x: &[u8]) -> u8 {
+        x[0]
+    }
+);
+EOF
+must_fail "C13: the variable on a line of its own inside allow(...)" "$ALLOW_RULE"
+
+fresh; probe <<'EOF'
+macro_rules! zz_inner {
+    ($attr:tt $i:item) => {
+        # $attr
+        $i
+    };
+}
+macro_rules! zz {
+    ($a:ident, $c:ident, $l:ident, $i:item) => {
+        zz_inner! { [$a($c::$l)] $i }
+    };
+}
+zz!(
+    allow,
+    clippy,
+    indexing_slicing,
+    pub(crate) fn zz_bad(x: &[u8]) -> u8 {
+        x[0]
+    }
+);
+EOF
+must_fail "C13: # \$attr, the brackets passed as one token tree" "$MACRO_ATTR_RULE"
+
+fresh; probe <<'EOF'
+macro_rules! zz_inner {
+    ($attr:tt $i:item) => {
+        #
+        $attr
+        $i
+    };
+}
+EOF
+must_fail "C13: a # at the end of a line" "$MACRO_ATTR_RULE"
+
+fresh; probe <<'EOF'
+macro_rules! zz {
+    ($m:meta, $i:item) => {
+        #[$m]
+        $i
+    };
+}
+EOF
+must_fail "C13: #[\$m] with a meta variable" "$MACRO_ATTR_RULE"
+
+# C14: code that only another target compiles. The condition must be on
+# the list, and clippy must run for a target where it is true (the cases
+# that run clippy are further down, with the other stand-ins for cargo).
+fresh; probe <<'EOF'
+#[cfg(windows)]
+pub(crate) fn zz_bad(x: &[u8], i: usize) -> u8 {
+    x[i + 1] as u8 + 1
+}
+EOF
+must_fail "C14: #[cfg(windows)]" "$CFG_RULE"
+
+fresh; probe <<'EOF'
+#[cfg(target_os = "haiku")]
+pub(crate) fn zz_bad(x: &[u8], i: usize) -> u8 {
+    x[i + 1] as u8 + 1
+}
+EOF
+must_fail "C14: #[cfg(target_os = \"haiku\")]" "$CFG_RULE"
+
+fresh; probe <<'EOF'
+#[cfg(
+    windows
+)]
+pub(crate) fn zz_bad(x: &[u8], i: usize) -> u8 {
+    x[i + 1] as u8 + 1
+}
+EOF
+must_fail "C14: a cfg over several lines" "$CFG_RULE"
+
+fresh; probe <<'EOF'
+#[cfg(any(unix, zz_never))]
+pub(crate) fn zz_fine() {}
+#[cfg(not(any(unix, zz_never)))]
+pub(crate) fn zz_bad(x: &[u8], i: usize) -> u8 {
+    x[i + 1] as u8 + 1
+}
+EOF
+must_fail "C14: a condition that looks like a known one" "$CFG_RULE"
+
+fresh; probe <<'EOF'
+# [ cfg ( feature = "zz" ) ]
+pub(crate) fn zz_bad(x: &[u8], i: usize) -> u8 {
+    x[i + 1] as u8 + 1
+}
+EOF
+must_fail "C14: a cfg with spaces" "$CFG_RULE"
+
+fresh; probe <<'EOF'
+#[cfg(unix)] #[cfg(zz_never)]
+pub(crate) fn zz_bad(x: &[u8], i: usize) -> u8 {
+    x[i + 1] as u8 + 1
+}
+EOF
+must_fail "C14: a second cfg on the line of a known one" "$CFG_RULE"
+
+fresh; probe <<'EOF'
+#[cfg(unix)]
+pub(crate) fn zz_fine() {}
+#[cfg(not(unix))]
+pub(crate) fn zz_fine() {}
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub(crate) fn zz_more() {}
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub(crate) fn zz_more() {}
+EOF
+must_pass "C14: the known conditions pass"
+
+# C15: code in the crate root, which the layer rule cannot place.
+fresh
+cat >> "$W/src/lib.rs" <<'EOF'
+
+mod zz {
+    pub(crate) fn zz() {
+        crate::info!("xbase logs");
+    }
+}
+EOF
+must_fail "C15: an inline module in lib.rs that logs" "$LIB_RS_RULE"
+
+fresh
+cat >> "$W/src/lib.rs" <<'EOF'
+
+pub(crate) fn zz() {
+    crate::info!("xbase logs");
+}
+EOF
+must_fail "C15: a function in lib.rs" "$LIB_RS_RULE"
+
+fresh
+cat >> "$W/src/lib.rs" <<'EOF'
+
+#[macro_use]
+mod zz;
+EOF
+must_fail "C15: an outer attribute in lib.rs" "$LIB_RS_RULE"
+
+fresh
+cat >> "$W/src/lib.rs" <<'EOF'
+
+pub use error::{Error as Zz}; fn zz() { crate::info!("x"); }
+EOF
+must_fail "C15: code after a re-export on the same line" "$LIB_RS_RULE"
+
+fresh
+cat >> "$W/src/lib.rs" <<'EOF'
+
+static ZZ: std::sync::Mutex<u8> = std::sync::Mutex::new(0);
+EOF
+must_fail "C15: a static in lib.rs" "$LIB_RS_RULE"
+
+fresh
+insert_after src/lib.rs '        clippy::arithmetic_side_effects' '    ), allow(clippy::arithmetic_side_effects'
+must_fail "C15: a second lint level inside the lint block of lib.rs" "$LIB_RS_RULE"
 
 # ---------------------------------------------------------------------
 # A tool that is not installed is not a pass
@@ -977,6 +1543,94 @@ elif ! printf '%s\n' "$OUT" | grep -q 'FAIL  rust-1.85.0 is not installed' ||
     broken "no Rust 1.85.0 at release: no FAIL line for the toolchain and for a target"
 elif [ "$VERBOSE" -eq 1 ]; then
     echo "ok  a missing Rust 1.85.0 and missing targets fail at release"
+fi
+
+# C14 of the wave 1 review: clippy is asked for each of the other
+# targets, with warnings denied. A stand-in for cargo writes down how it
+# was called.
+ASK="$TMP/stub-asks"
+mkdir -p "$ASK"
+cat > "$ASK/cargo" <<EOF
+#!/bin/sh
+echo "\$*" >> "$TMP/cargo-calls"
+exit 0
+EOF
+cat > "$ASK/rustup" <<'EOF'
+#!/bin/sh
+printf 'x86_64-pc-windows-msvc\naarch64-apple-darwin\nwasm32-unknown-unknown\n'
+EOF
+chmod +x "$ASK/cargo" "$ASK/rustup"
+
+fresh
+CASES=$((CASES + 1))
+: > "$TMP/cargo-calls"
+OUT=$(cd "$W" && PATH="$ASK:$PATH" bash tools/check.sh 2>&1)
+STATUS=$?
+asked=1
+for target in x86_64-pc-windows-msvc aarch64-apple-darwin wasm32-unknown-unknown; do
+    grep -q -x -F -- "clippy --quiet --target $target -- -D warnings" "$TMP/cargo-calls" || asked=0
+done
+if [ "$STATUS" -ne 0 ]; then
+    broken "C14: clippy for the other targets: check.sh failed with a cargo that always succeeds"
+elif [ "$asked" -ne 1 ]; then
+    broken "C14: check.sh did not run clippy with -D warnings for each of the three other targets"
+elif [ "$VERBOSE" -eq 1 ]; then
+    echo "ok  C14: clippy is run for each of the other targets"
+fi
+
+# The same stand-in, but clippy fails for one target: that is a failure.
+FAILS="$TMP/stub-clippy-fails"
+mkdir -p "$FAILS"
+cat > "$FAILS/cargo" <<'EOF'
+#!/bin/sh
+case "$*" in
+    "clippy --quiet --target wasm32-unknown-unknown -- -D warnings") exit 101 ;;
+    *) exit 0 ;;
+esac
+EOF
+cp "$ASK/rustup" "$FAILS/rustup"
+chmod +x "$FAILS/cargo" "$FAILS/rustup"
+
+fresh
+OUT=$(cd "$W" && PATH="$FAILS:$PATH" bash tools/check.sh 2>&1)
+STATUS=$?
+judge "C14: clippy fails for one of the other targets" "cargo clippy --target wasm32-unknown-unknown"
+
+# And for real, when clippy and the Windows target are installed: an index
+# and an addition in a file that only a target without Unix compiles. The
+# host run of clippy cannot see it. Every other cargo step is skipped by
+# the stand-in, so the one FAIL line is the one that matters.
+REAL_CARGO=$(command -v cargo || true)
+if [ -n "$REAL_CARGO" ] && cargo clippy --version >/dev/null 2>&1 &&
+   rustup target list --installed 2>/dev/null | grep -q -x x86_64-pc-windows-msvc; then
+    REAL="$TMP/stub-real-clippy"
+    mkdir -p "$REAL"
+    cat > "$REAL/cargo" <<EOF
+#!/bin/sh
+case "\$*" in
+    "clippy --version") exec "$REAL_CARGO" clippy --version ;;
+    "clippy --quiet --target x86_64-pc-windows-msvc -- -D warnings") exec "$REAL_CARGO" "\$@" ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$REAL/cargo"
+    fresh
+    insert_after src/random/os_unsupported.rs '    buf.fill(0);' '    let _first = buf[0] + 1;'
+    OUT=$(cd "$W" && CARGO_TARGET_DIR="$TMP/target-c14" PATH="$REAL:$PATH" bash tools/check.sh 2>&1)
+    STATUS=$?
+    judge "C14: an index behind cfg(not(unix)) is found by clippy for Windows" "cargo clippy --target x86_64-pc-windows-msvc"
+    # The unchanged file passes the same run, so the failure is the index.
+    fresh
+    CASES=$((CASES + 1))
+    OUT=$(cd "$W" && CARGO_TARGET_DIR="$TMP/target-c14" PATH="$REAL:$PATH" bash tools/check.sh 2>&1)
+    STATUS=$?
+    if [ "$STATUS" -ne 0 ]; then
+        broken "C14: the unchanged sources fail clippy for Windows"
+    elif [ "$VERBOSE" -eq 1 ]; then
+        echo "ok  C14: the unchanged sources pass clippy for Windows"
+    fi
+else
+    echo "selftest: clippy or the Windows target is not installed; the real C14 case did not run"
 fi
 
 # An option that does not exist is an error, not a silent pass.

@@ -418,8 +418,19 @@ fn unsafe_characters_are_escaped_when_printed() {
     // One line for the error, one for the cause; nothing else breaks a line.
     assert_eq!(debug.lines().count(), 2);
     assert_eq!(first_unsafe_char(&debug.replace('\n', "")), None);
+    // The text holds a `[`, which belongs to the form of a report line,
+    // so it is put in quotes there, and its own quote is escaped
+    // (finding B6 of the wave 1 review).
+    let quoted = format!("\"{}\"", ESCAPED.replace('"', "\\\""));
     assert!(
-        debug.ends_with(&format!("\ncaused by: {ESCAPED}")),
+        debug.starts_with(&format!(
+            "\"{0}: {0}\" [test.raw, other] note=",
+            &quoted[1..quoted.len() - 1]
+        )),
+        "{debug}"
+    );
+    assert!(
+        debug.ends_with(&format!("\ncaused by: {quoted}")),
         "{debug}"
     );
     // Inside an attribute value the quote is escaped too.
@@ -524,9 +535,12 @@ fn the_debug_form() {
     assert_eq!(
         format!("{top:?}"),
         "starting the server: cannot start [app.start.failed, internal]\n\
-         caused by: reading the key file: no such file [std.io, not_found]\n\
-         caused by: no such file"
+         caused by: reading the key file: no such file [std.io, not_found]"
     );
+    // The std error is still the cause; the report does not print its
+    // text a second time (finding B13 of the wave 1 review).
+    assert_eq!(top.chain().count(), 3);
+    assert_eq!(top.root_cause().to_string(), "no such file");
     assert_eq!(top.to_string(), "starting the server: cannot start");
 
     // `Report` prints the same text with `{}` and with `{:?}`.
@@ -987,4 +1001,478 @@ fn an_error_goes_into_a_boxed_std_error() {
     assert_eq!(wrapped.to_string(), "inside");
     let as_dyn: &(dyn StdError + 'static) = &plain("x");
     assert!(as_dyn.is::<Error>());
+}
+
+// ---------------------------------------------------------------------
+// Findings of the wave 1 review (docs/review/wave1-errors-logging.md).
+// ---------------------------------------------------------------------
+
+/// A foreign error whose `Display` writes `before` and then returns an
+/// error.
+#[derive(Debug)]
+struct BadDisplay(&'static str);
+
+impl fmt::Display for BadDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)?;
+        Err(fmt::Error)
+    }
+}
+
+impl StdError for BadDisplay {}
+
+/// A foreign error whose `Display` writes without end, and goes on
+/// after the writer has refused.
+#[derive(Debug)]
+struct Endless;
+
+impl fmt::Display for Endless {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for _ in 0..100_000 {
+            let _ = f.write_str("0123456789");
+        }
+        Ok(())
+    }
+}
+
+impl StdError for Endless {}
+
+#[test]
+fn converting_an_io_error_whose_display_fails_does_not_panic() {
+    // E25 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // Finding B2 of the wave 1 review: `to_string()` panicked here.
+    let error: Error = io::Error::other(BadDisplay("")).into();
+    assert_eq!(error.message(), "<display failed>");
+    assert_eq!(error.code(), "std.io");
+    assert!(error.find_source::<io::Error>().is_some());
+
+    // What was written before the failure is kept.
+    let error: Error = io::Error::other(BadDisplay("half a sent")).into();
+    assert_eq!(error.message(), "half a sent<display failed>");
+    assert_eq!(error.to_string(), "half a sent<display failed>");
+
+    // And through `.context(..)` on a `Result`.
+    let failed: std::result::Result<(), io::Error> = Err(io::Error::other(BadDisplay("x")));
+    let error = failed.context("saving").unwrap_err();
+    assert_eq!(error.to_string(), "saving: x<display failed>");
+}
+
+#[test]
+fn the_text_taken_from_a_std_error_is_capped() {
+    // E25 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // Finding B2: a payload cannot write a message of any size.
+    let error: Error = io::Error::other(Endless).into();
+    assert_eq!(error.message().len(), 8_192 + "…<cut>".len());
+    assert!(error.message().ends_with("78901…<cut>"));
+
+    // The cut is on a character border.
+    #[derive(Debug)]
+    struct Wide;
+    impl fmt::Display for Wide {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a")?;
+            f.write_str(&"\u{1f600}".repeat(3_000))
+        }
+    }
+    impl StdError for Wide {}
+    let error: Error = io::Error::other(Wide).into();
+    let kept = error.message().strip_suffix("…<cut>").unwrap();
+    assert_eq!(kept.len(), 1 + 4 * 2_047);
+    assert!(kept.len() <= 8_192);
+}
+
+#[test]
+fn the_report_of_a_cause_whose_display_fails_does_not_panic() {
+    // E26 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // Finding B3 of the wave 1 review: `{:?}` and `report()` failed, and
+    // `format!` then panicked.
+    let error = plain("top").with_source(BadDisplay("so far"));
+    assert_eq!(error.to_string(), "top");
+    let expected = "top [test.plain, other]\ncaused by: so far<display failed>";
+    assert_eq!(format!("{error:?}"), expected);
+    assert_eq!(format!("{error:#?}"), expected);
+    assert_eq!(error.report().to_string(), expected);
+    assert_eq!(format!("{:?}", error.report()), expected);
+
+    // Deeper in the chain, and the causes after it are still printed.
+    #[derive(Debug)]
+    struct Middle(io::Error);
+    impl fmt::Display for Middle {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            Err(fmt::Error)
+        }
+    }
+    impl StdError for Middle {
+        fn source(&self) -> Option<&(dyn StdError + 'static)> {
+            Some(&self.0)
+        }
+    }
+    let error = plain("top").with_source(Middle(io::Error::other("the root")));
+    assert_eq!(
+        format!("{error:?}"),
+        "top [test.plain, other]\ncaused by: <display failed>\ncaused by: the root"
+    );
+
+    // A cause that writes without end is cut, in the report too.
+    let error = plain("top").with_source(Endless);
+    let report = format!("{error:?}");
+    assert!(report.ends_with("…<cut>"));
+    assert!(report.len() < 8_192 + 100);
+}
+
+#[test]
+fn a_chain_of_a_million_does_not_overflow_the_stack() {
+    // E27 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // Finding B4 of the wave 1 review: dropping such a chain ended the program.
+    // The thread has a small stack, so recursion over the chain in any
+    // of these calls would be seen.
+    let run = std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let mut error = plain("the first failure");
+            for _ in 0..1_000_000 {
+                error = plain("retry").with_source(error);
+            }
+            assert_eq!(error.to_string(), "retry");
+            assert_eq!(error.chain().count(), 33);
+            assert_eq!(error.root_cause().to_string(), "retry");
+            assert!(error.find_source::<Error>().is_some());
+            assert!(error.find_source::<io::Error>().is_none());
+            let copy = error.clone();
+            let report = format!("{copy:?}");
+            assert_eq!(report.lines().count(), 33);
+            assert_eq!(error.report().to_string(), report);
+
+            // Walked by hand: at most 1 024 causes were kept, the
+            // nearest ones, and the report says how many went.
+            let mut kept = 0u32;
+            let mut cause = StdError::source(&error);
+            while let Some(current) = cause {
+                kept += 1;
+                cause = current.source();
+            }
+            assert!((513..=1_024).contains(&kept), "{kept}");
+            let dropped = 1_000_000 - kept;
+            let first_line = report.lines().next().unwrap();
+            assert_eq!(
+                first_line,
+                format!("retry [test.plain, other] ({dropped} causes dropped)")
+            );
+            drop(error);
+            drop(copy);
+        })
+        .unwrap();
+    run.join().unwrap();
+}
+
+#[test]
+fn a_chain_at_the_depth_cap_is_whole() {
+    // E27 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // 1 024 causes are kept; the 1 025th wrap cuts to the nearest 512.
+    let mut error = Error::new(ErrorKind::Other, "test.nested", "level 0");
+    for level in 1..=1_024 {
+        error = Error::new(ErrorKind::Other, "test.nested", format!("level {level}"))
+            .with_source(error);
+    }
+    let depth = |error: &Error| {
+        let mut last = error.message().to_string();
+        let mut count = 0;
+        let mut cause = StdError::source(error);
+        while let Some(current) = cause {
+            count += 1;
+            last = current
+                .downcast_ref::<Error>()
+                .unwrap()
+                .message()
+                .to_string();
+            cause = current.source();
+        }
+        (count, last)
+    };
+    assert_eq!(depth(&error), (1_024, "level 0".to_string()));
+    assert!(!format!("{error:?}").contains("dropped"));
+
+    let error = plain("one more").with_source(error);
+    assert_eq!(depth(&error), (513, "level 512".to_string()));
+    assert!(
+        format!("{error:?}").starts_with("one more [test.plain, other] (512 causes dropped)\n")
+    );
+    // A foreign cause counts as one and is never cut.
+    let error = plain("top").with_source(Loop);
+    assert_eq!(error.chain().count(), 33);
+}
+
+#[test]
+fn the_report_cannot_be_forged_from_data() {
+    // E28 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // Finding B6 of the wave 1 review.
+    // The message of the review: it looked like a code and an attribute.
+    let error =
+        Error::new(ErrorKind::Other, "a.b", "m [x.y, internal] position=1").with_attr("a=1 b", 2u8);
+    assert_eq!(
+        format!("{error:?}"),
+        "\"m [x.y, internal] position=1\" [a.b, other] a_1_b=2"
+    );
+    assert_eq!(error.to_string(), "m [x.y, internal] position=1");
+
+    // A plain text is not quoted, and a quote inside it stays as it is.
+    assert_eq!(
+        format!("{:?}", plain("no field \"name\"")),
+        "no field \"name\" [test.plain, other]"
+    );
+    // A text that begins with a quote is quoted, so that "begins with a
+    // quote" always means "is quoted".
+    assert_eq!(
+        format!("{:?}", plain("\"x\" [a.b, io]")),
+        "\"\\\"x\\\" [a.b, io]\" [test.plain, other]"
+    );
+    assert_eq!(
+        format!("{:?}", plain("\"quoted\" name")),
+        "\"\\\"quoted\\\" name\" [test.plain, other]"
+    );
+    // Each of the three characters of the form, in the message and in a
+    // context frame.
+    for raw in ["a[b", "a]b", "a=b"] {
+        let in_message = Error::new(ErrorKind::Other, "a.b", raw);
+        assert_eq!(format!("{in_message:?}"), format!("\"{raw}\" [a.b, other]"));
+        let in_frame = Error::new(ErrorKind::Other, "a.b", "m").context(raw);
+        assert_eq!(
+            format!("{in_frame:?}"),
+            format!("\"{raw}: m\" [a.b, other]")
+        );
+    }
+    // A backslash before the closing quote cannot open the text again.
+    assert_eq!(
+        format!("{:?}", plain("a=b\\")),
+        "\"a=b\\\\\" [test.plain, other]"
+    );
+
+    // Keys: every byte outside `A-Z a-z 0-9 _ . -` is `_`.
+    let error = plain("m")
+        .with_attr("", 1u8)
+        .with_attr("a b", 2u8)
+        .with_attr("c=d", 3u8)
+        .with_attr("e\"f", 4u8)
+        .with_attr("g\nh", 5u8)
+        .with_attr("é", 6u8)
+        .with_attr("ok.key-1_x", 7u8)
+        .with_attr("[k]", "v\" w=1");
+    assert_eq!(
+        format!("{error:?}"),
+        "m [test.plain, other] _=1 a_b=2 c_d=3 e_f=4 g_h=5 __=6 ok.key-1_x=7 _k_=\"v\\\" w=1\""
+    );
+    // The stored key is not changed.
+    assert_eq!(error.attr("a b"), Some(&Attr::U64(2)));
+
+    // A foreign cause cannot pass for a cause of this crate.
+    let error = plain("top").with_source(io::Error::other("x [a.b, internal] position=9"));
+    assert_eq!(
+        format!("{error:?}"),
+        "top [test.plain, other]\ncaused by: \"x [a.b, internal] position=9\""
+    );
+    // A cause of this crate is quoted by the same rule.
+    let error = plain("top").with_source(plain("in=side"));
+    assert_eq!(
+        format!("{error:?}"),
+        "top [test.plain, other]\ncaused by: \"in=side\" [test.plain, other]"
+    );
+}
+
+/// Reads one line of a report by the rule written at `Report`: the
+/// text, the code, the kind and the attributes as `(key, value)`.
+fn parse_report_line(line: &str) -> (String, String, String, Vec<(String, String)>) {
+    let mut text = String::new();
+    let rest;
+    if let Some(quoted) = line.strip_prefix('"') {
+        let mut chars = quoted.char_indices();
+        let mut end = None;
+        while let Some((index, c)) = chars.next() {
+            match c {
+                '\\' => {
+                    let (_, escaped) = chars.next().expect("an escape has two characters");
+                    text.push('\\');
+                    text.push(escaped);
+                }
+                '"' => {
+                    end = Some(index);
+                    break;
+                }
+                other => text.push(other),
+            }
+        }
+        rest = &quoted[end.expect("the quoted text is closed") + 1..];
+    } else {
+        let open = line.find('[').expect("a line has a code");
+        text.push_str(line[..open].trim_end());
+        assert!(!text.contains(['[', ']', '=']), "{line}");
+        rest = &line[open..];
+    }
+    let rest = rest.trim_start().strip_prefix('[').expect("the code group");
+    let close = rest.find(']').unwrap();
+    let (code, kind) = rest[..close].split_once(", ").unwrap();
+    assert!(xbase::error::is_valid_code(code), "{line}");
+    let mut attrs = Vec::new();
+    let mut tail = &rest[close + 1..];
+    while let Some(after) = tail.strip_prefix(' ') {
+        if after.starts_with('(') {
+            break;
+        }
+        let (key, value_on) = after.split_once('=').unwrap();
+        assert!(
+            key.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')),
+            "{line}"
+        );
+        let value_len = if let Some(body) = value_on.strip_prefix('"') {
+            let mut skip = false;
+            let mut len = None;
+            for (index, c) in body.char_indices() {
+                if skip {
+                    skip = false;
+                } else if c == '\\' {
+                    skip = true;
+                } else if c == '"' {
+                    len = Some(index + 2);
+                    break;
+                }
+            }
+            len.expect("a text value is closed")
+        } else {
+            value_on.find(' ').unwrap_or(value_on.len())
+        };
+        attrs.push((key.to_string(), value_on[..value_len].to_string()));
+        tail = &value_on[value_len..];
+    }
+    (text, code.to_string(), kind.to_string(), attrs)
+}
+
+#[test]
+fn a_report_line_of_random_data_reads_back_as_what_it_is() {
+    // E28 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // Finding B6: not `contains`, a parse. Whatever the message, the frames and
+    // the text attributes hold, the code, the kind and the attributes
+    // that are read back are the real ones.
+    let mut rng = Rng::new(common::DEFAULT_SEED);
+    let pieces = [
+        " [a.b, internal]",
+        " position=1",
+        "\"",
+        "\\",
+        "=",
+        "[",
+        "]",
+        " ",
+        "x",
+        "caused by: ",
+        "\n",
+        "(3 causes dropped)",
+    ];
+    for _ in 0..3_000 {
+        let text = |rng: &mut Rng| {
+            let mut out = String::new();
+            for _ in 0..rng.below(6) {
+                if rng.bool() {
+                    let piece: &&str = rng.pick(&pieces);
+                    out.push_str(piece);
+                } else {
+                    out.push_str(&rng.string(4));
+                }
+            }
+            out
+        };
+        let message = text(&mut rng);
+        let mut error = Error::new(ErrorKind::Timeout, "real.code", message)
+            .with_attr("count", 7u8)
+            .with_attr("note", text(&mut rng));
+        if rng.bool() {
+            error = error.context(text(&mut rng));
+        }
+        let report = format!("{error:?}");
+        assert_eq!(report.lines().count(), 1, "{report:?}");
+        let (shown, code, kind, attrs) = parse_report_line(&report);
+        assert_eq!(code, "real.code", "{report}");
+        assert_eq!(kind, "timeout", "{report}");
+        assert_eq!(attrs.len(), 2, "{report}");
+        assert_eq!(attrs[0], ("count".to_string(), "7".to_string()), "{report}");
+        assert_eq!(attrs[1].0, "note", "{report}");
+        // The text is the display text (with `"` escaped when quoted).
+        let display = error.to_string();
+        if report.starts_with('"') {
+            assert_eq!(shown, display.replace('"', "\\\""), "{report}");
+        } else {
+            assert_eq!(shown, display.trim_end(), "{report}");
+        }
+    }
+}
+
+#[test]
+fn a_converted_std_error_prints_its_text_once() {
+    // E29 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // Finding B13 of the wave 1 review: it read `ctx: x [std.io, io]` and then
+    // `caused by: x`.
+    let failed: std::result::Result<(), io::Error> = Err(io::Error::other("x"));
+    let error = failed.context("ctx").unwrap_err();
+    assert_eq!(error.to_string(), "ctx: x");
+    assert_eq!(format!("{error:?}"), "ctx: x [std.io, io]");
+    // The cause is still there for code.
+    assert_eq!(error.chain().count(), 2);
+    assert!(StdError::source(&error).is_some());
+    assert!(error.find_source::<io::Error>().is_some());
+
+    // Every conversion.
+    let parse = "x".parse::<u8>().unwrap_err();
+    let text = parse.to_string();
+    let error = Error::from(parse);
+    assert_eq!(
+        format!("{error:?}"),
+        format!("{text} [std.parse_int, invalid_input]")
+    );
+    let error = Error::from(fmt::Error);
+    assert_eq!(format!("{error:?}").lines().count(), 1);
+
+    // What is below the std error is still printed: an `io::Error` made
+    // from an error hands on the cause of that error.
+    let inner = plain("inner").with_source(io::Error::other("the root"));
+    let error = Error::from(io::Error::other(inner));
+    assert_eq!(
+        format!("{error:?}"),
+        "inner [std.io, io]\ncaused by: the root"
+    );
+
+    // Deeper in a chain the same holds.
+    let low = Error::from(io::Error::other("disk"));
+    let top = plain("top").with_source(low);
+    assert_eq!(
+        format!("{top:?}"),
+        "top [test.plain, other]\ncaused by: disk [std.io, io]"
+    );
+
+    // A cause set by hand is always printed, also when its text is the
+    // same, and also on an error that was converted before.
+    let error = plain("same").with_source(io::Error::other("same"));
+    assert_eq!(
+        format!("{error:?}"),
+        "same [test.plain, other]\ncaused by: same"
+    );
+    let error = Error::from(io::Error::other("x")).with_source(io::Error::other("y"));
+    assert_eq!(format!("{error:?}"), "x [std.io, io]\ncaused by: y");
+    // A clone prints the same.
+    let error = Error::from(io::Error::other("x"));
+    assert_eq!(format!("{:?}", error.clone()), "x [std.io, io]");
+}
+
+#[test]
+fn empty_context_frames_are_printed_as_they_are() {
+    // E30 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // Missing test 11 of the wave 1 review: pinned, not skipped. An
+    // empty frame is the caller's own text; hiding it would hide a bug.
+    let error = plain("m").context("").context("");
+    assert_eq!(error.to_string(), ": : m");
+    assert_eq!(format!("{error:?}"), ": : m [test.plain, other]");
+    let error = plain("").context("").context("").context("");
+    assert_eq!(error.to_string(), ": : ");
+    assert_eq!(format!("{error:?}"), ": :  [test.plain, other]");
+    let error = plain("").context("");
+    assert_eq!(error.to_string(), "");
+    assert_eq!(format!("{error:?}"), " [test.plain, other]");
 }

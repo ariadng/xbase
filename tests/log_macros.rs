@@ -20,6 +20,7 @@ fn show(value: &xbase::log::Value<'_>) -> String {
         Value::I64(n) => n.to_string(),
         Value::U64(n) => n.to_string(),
         Value::F64(x) => format!("{x:?}"),
+        Value::F32(x) => format!("{x:?}"),
         Value::Str(s) => format!("'{s}'"),
         Value::Bytes(bytes) => format!("{bytes:02x?}"),
         Value::Display(shown) => format!("<{shown}>"),
@@ -303,6 +304,187 @@ mod hygiene {
         ::xbase::error!("m");
         ::xbase::log!(::xbase::log::Level::Info, "m", a = 1);
         ::xbase::log!(target: "t", ::xbase::log::Level::Info, "m", a = 1,);
+    }
+}
+
+/// Finding B10 of the wave 1 review: a caller with a type named `str`
+/// broke every macro call, because the macros wrote `AsRef::<str>`.
+/// Each module below has one more name of its own that the macros, or
+/// the standard prelude, also use. The test is that it compiles.
+mod shadowed {
+    #![allow(
+        dead_code,
+        non_camel_case_types,
+        non_snake_case,
+        non_upper_case_globals
+    )]
+
+    /// What every module below logs, once per form of the macros.
+    macro_rules! log_all {
+        () => {
+            ::xbase::trace!("m");
+            ::xbase::debug!("m", a = 1);
+            ::xbase::info!(target: "t", "m", a = 1, b = "x");
+            ::xbase::warn!("m", a = 1,);
+            ::xbase::error!(target: "t", "m");
+            ::xbase::log!(::xbase::log::Level::Info, "m", a = 1);
+            ::xbase::log!(target: "t", ::xbase::log::Level::Info, "m");
+        };
+    }
+
+    pub mod type_str {
+        pub struct str;
+        pub fn run() {
+            log_all!();
+        }
+    }
+    pub mod type_string {
+        pub struct String;
+        pub fn run() {
+            log_all!();
+        }
+    }
+    pub mod type_option {
+        pub struct Option;
+        pub struct Some;
+        pub struct None;
+        pub fn run() {
+            log_all!();
+        }
+    }
+    pub mod type_result {
+        pub struct Result;
+        pub struct Ok;
+        pub struct Err;
+        pub fn run() {
+            log_all!();
+        }
+    }
+    pub mod primitive_names {
+        pub struct bool;
+        pub struct char;
+        pub struct u8;
+        pub struct u16;
+        pub struct u32;
+        pub struct u64;
+        pub struct usize;
+        pub struct i8;
+        pub struct i16;
+        pub struct i32;
+        pub struct i64;
+        pub struct isize;
+        pub struct f32;
+        pub struct f64;
+        pub fn run() {
+            log_all!();
+        }
+    }
+    pub mod functions_and_constants {
+        // Values with the names of the prelude's variants and of types.
+        pub fn Some() {}
+        pub fn Ok() {}
+        pub fn Err() {}
+        pub const None: () = ();
+        pub fn format_args() {}
+        pub fn module_path() {}
+        pub fn stringify() {}
+        pub fn str() {}
+        pub fn bool() {}
+        pub fn u8() {}
+        pub fn run() {
+            log_all!();
+        }
+    }
+    pub mod macros_of_its_own {
+        #[allow(unused_macros)]
+        macro_rules! format_args {
+            ($($anything:tt)*) => {
+                compile_error!("the macro used the caller's `format_args!`")
+            };
+        }
+        #[allow(unused_macros)]
+        macro_rules! module_path {
+            ($($anything:tt)*) => {
+                compile_error!("the macro used the caller's `module_path!`")
+            };
+        }
+        #[allow(unused_macros)]
+        macro_rules! stringify {
+            ($($anything:tt)*) => {
+                compile_error!("the macro used the caller's `stringify!`")
+            };
+        }
+        #[allow(unused_macros)]
+        macro_rules! concat {
+            ($($anything:tt)*) => {
+                compile_error!("the macro used the caller's `concat!`")
+            };
+        }
+        pub fn run() {
+            log_all!();
+        }
+    }
+    pub mod modules_core_and_std {
+        // The macros write `::core`, which is the crate, not this.
+        pub mod core {
+            pub mod convert {}
+            pub mod primitive {}
+        }
+        pub mod std {}
+        pub mod alloc {}
+        pub fn run() {
+            log_all!();
+        }
+    }
+    pub mod traits_of_its_own {
+        pub trait AsRef {}
+        pub trait ToValue {}
+        pub trait Display {}
+        pub trait Into {}
+        pub trait From {}
+        pub fn run() {
+            log_all!();
+        }
+    }
+}
+
+#[test]
+fn the_macros_do_not_mind_a_caller_that_shadows_std_names() {
+    // G68 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // G53, widened by finding B10 of the wave 1 review.
+    let (keep, _scope) = capture();
+    let runs: [(&str, fn()); 9] = [
+        ("type_str", shadowed::type_str::run),
+        ("type_string", shadowed::type_string::run),
+        ("type_option", shadowed::type_option::run),
+        ("type_result", shadowed::type_result::run),
+        ("primitive_names", shadowed::primitive_names::run),
+        (
+            "functions_and_constants",
+            shadowed::functions_and_constants::run,
+        ),
+        ("macros_of_its_own", shadowed::macros_of_its_own::run),
+        ("modules_core_and_std", shadowed::modules_core_and_std::run),
+        ("traits_of_its_own", shadowed::traits_of_its_own::run),
+    ];
+    for (name, run) in runs {
+        let before = keep.lines().len();
+        run();
+        let lines = keep.lines();
+        let path = format!("log_macros::shadowed::{name}");
+        assert_eq!(
+            lines[before..],
+            [
+                format!("TRACE {path} m"),
+                format!("DEBUG {path} m a=1"),
+                "INFO t m a=1 b='x'".to_string(),
+                format!("WARN {path} m a=1"),
+                "ERROR t m".to_string(),
+                format!("INFO {path} m a=1"),
+                "INFO t m".to_string(),
+            ],
+            "{name}"
+        );
     }
 }
 

@@ -17,36 +17,61 @@
 //!
 //! # How the caps work together
 //!
-//! 1. **What is counted.** A cap on a message, a target or a value counts
-//!    the bytes of the text *before* it is escaped. A text is cut on a
-//!    character border, at or below its cap, and `…[cut]` is put after
-//!    it, inside the quotes. The mark is not counted. A text of exactly
-//!    the cap is whole.
+//! 1. **What is counted.** A cap on a message, a target or a value
+//!    counts the bytes the text takes *in the line*, that is after it is
+//!    escaped: a line feed counts 2 (`\n`), U+0001 counts 5 in a text
+//!    line (`\u{1}`) and 6 in a JSON line (`\u0001`). A text is cut on a
+//!    character border so that the escaped form of what is kept fits the
+//!    cap, and `…[cut]` is put after it, inside the quotes. The mark and
+//!    the quotes are not counted. A text whose escaped form is exactly
+//!    the cap is whole. So data cannot make a text longer than its cap
+//!    by being made of characters that grow when escaped.
 //! 2. **Message:** 8 192 bytes. **Target:** 2 048 bytes. **Key:** 64
-//!    bytes, cut without a mark; a number added to make a key unique
-//!    (`_2`) stays inside the 64 bytes.
+//!    bytes before escaping, cut without a mark; a number added to make
+//!    a key unique (`_2`) stays inside the 64 bytes.
 //! 3. **Value:** `max_value_bytes` (2 048 unless set; 0 to 65 536). It
 //!    applies to text, to bytes (counted as hex digits, cut between two
 //!    bytes), to `Display` and `Debug` values and to errors. An error has
 //!    one budget for its message and all its causes together; the text
 //!    in which the budget ends gets the mark and later causes are left
-//!    out. `null`, booleans, numbers and `[redacted]` are never cut.
+//!    out. In a JSON line the member names and the punctuation of the
+//!    error object are not counted; they are under 300 bytes. `null`,
+//!    booleans, numbers and `[redacted]` are never cut.
 //! 4. **Fields:** the first 64 are looked at.
 //! 5. **Line:** the level, the time, the target and the message always
-//!    fit (their caps make sure of it, see `HEAD_MAX_BYTES` below). Fields are
-//!    added one by one. The first field that would push the line past its
-//!    limit is left out **whole**, and so is every field after it. A line
-//!    is never cut inside a field, so no quote is left open and no escape
-//!    is torn.
+//!    fit (their caps make sure of it, see `HEAD_MAX_BYTES` below).
+//!    Fields are tried one by one, in the order given. A field that
+//!    would push the line past its limit is left out **whole**, and only
+//!    that field: the fields after it are still tried, each by itself.
+//!    So a field is lost only when the line has no room for that very
+//!    field, never because an earlier one was too long. A line is never
+//!    cut inside a field, so no quote is left open and no escape is
+//!    torn.
 //! 6. **`fields_dropped`:** when any field was left out, by rule 4 or
 //!    rule 5, the line ends with `fields_dropped=N`, where N counts both.
-//!    Room for it is kept free, so it always fits. A field of the record
-//!    with that name is renamed like one named `level`.
+//!    The last 64 bytes of a line are kept free for it, so it always
+//!    fits. A field of the record with that name is renamed like one
+//!    named `level`.
+//!
+//! What this gives against data chosen by an attacker: with the default
+//! value cap one field takes at most about 2 700 bytes of a line and
+//! the head at most 10 384, so the first 20 fields of a record always
+//! fit, whatever is in them and in the message. Past that a line can
+//! fill up, and then later fields are lost unless they are small enough
+//! for the room that is left. Put the fields that matter first.
 //!
 //! A `Display` or `Debug` value writes through [`Capped`], which takes
 //! text only up to the cap, then answers every further call with an
 //! error. A value that goes on writing after the error gets nothing
 //! stored.
+//!
+//! # One escape per string
+//!
+//! Every text is escaped exactly once, by [`Capped`], on its way into
+//! the line. An [`Error`] of this crate escapes its own `Display`
+//! output, so it is not printed with `{}` here: its frames and its
+//! message are written as stored. A JSON reader therefore gets back the
+//! message as it was given.
 
 use std::fmt::{self, Write as _};
 use std::io::Write;
@@ -60,11 +85,11 @@ use super::value::{Field, Value};
 use crate::error::{Error, ErrorKind, Result, codes};
 use crate::limits::{
     LOG_DEFAULT_VALUE_BYTES, LOG_MAX_FIELDS, LOG_MAX_KEY_BYTES, LOG_MAX_LINE_BYTES,
-    LOG_MAX_MESSAGE_BYTES, LOG_MAX_VALUE_BYTES, MAX_CAUSE_CHAIN,
+    LOG_MAX_MESSAGE_BYTES, LOG_MAX_VALUE_BYTES, LOG_MAX_WRITE_INTERRUPTS, MAX_CAUSE_CHAIN,
 };
 use crate::util::alphabet::HEX_LOWER;
 use crate::util::civil::rfc3339_millis;
-use crate::util::escape::{Form, write_escaped};
+use crate::util::escape::{Form, escaped_len, write_escaped};
 use crate::util::internal;
 
 /// Put after a text that was cut at a cap.
@@ -93,16 +118,12 @@ const TAIL_RESERVE: usize = 64;
 /// The length a line may have after its last field.
 const FIELD_LIMIT: usize = LOG_MAX_LINE_BYTES.saturating_sub(TAIL_RESERVE);
 
-/// One escaped character is at most this many bytes for each byte it had
-/// (a control character of one byte becomes `\u0000`).
-const ESCAPE_GROWTH: usize = 6;
-
 /// The most bytes a line can hold before its first field: the fixed
-/// parts (under 128 bytes), and the target and the message, each escaped
-/// at the worst rate and with a cut mark.
+/// parts (under 128 bytes), and the target and the message, each at its
+/// cap (which counts escaped bytes) and with a cut mark.
 const HEAD_MAX_BYTES: usize = 128usize
-    .saturating_add(TARGET_MAX_BYTES.saturating_mul(ESCAPE_GROWTH))
-    .saturating_add(LOG_MAX_MESSAGE_BYTES.saturating_mul(ESCAPE_GROWTH))
+    .saturating_add(TARGET_MAX_BYTES)
+    .saturating_add(LOG_MAX_MESSAGE_BYTES)
     .saturating_add(CUT_MARK.len().saturating_mul(2));
 
 /// The caps on target and message leave room for the head of every
@@ -110,8 +131,8 @@ const HEAD_MAX_BYTES: usize = 128usize
 /// length and the build stops here.
 const _: [(); 1] = [(); (HEAD_MAX_BYTES <= FIELD_LIMIT) as usize];
 
-/// A value is fed to the escaper in pieces of this size, so the length
-/// of the line is looked at often enough.
+/// A value is fed to the escaper in pieces of this size (before
+/// escaping), so the length of the line is looked at often enough.
 const CHUNK_BYTES: usize = 1_024;
 
 /// The two line formats.
@@ -236,6 +257,22 @@ fn split_floor(s: &str, max: usize) -> (&str, &str) {
     s.split_at_checked(at).unwrap_or((s, ""))
 }
 
+/// Splits `s` at the last character border where the escaped form of
+/// the first part is at most `max` bytes. Also gives that escaped
+/// length.
+fn split_escaped_floor(s: &str, max: usize, form: Form) -> (&str, &str, usize) {
+    let mut used = 0usize;
+    for (index, c) in s.char_indices() {
+        let next = used.saturating_add(escaped_len(c, form));
+        if next > max {
+            let (taken, refused) = s.split_at_checked(index).unwrap_or((s, ""));
+            return (taken, refused, used);
+        }
+        used = next;
+    }
+    (s, "", used)
+}
+
 /// True for a byte that a text line may show outside quotes.
 fn is_bare_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'/' | b'@' | b'+' | b'-')
@@ -248,7 +285,7 @@ fn is_key_byte(byte: u8) -> bool {
 
 /// The writer every untrusted text goes through on its way into a line.
 ///
-/// It escapes what it is given, counts the bytes before escaping, and
+/// It escapes what it is given, counts the bytes after escaping, and
 /// stops for good at the cap (`cut`) or when the line has become longer
 /// than any line may be (`over`). After that every call returns an error
 /// and stores nothing, so a value that never stops writing costs time
@@ -256,7 +293,7 @@ fn is_key_byte(byte: u8) -> bool {
 struct Capped<'a> {
     out: &'a mut Buf,
     form: Form,
-    /// Bytes still taken, counted before escaping.
+    /// Bytes still taken, counted as the line holds them: escaped.
     left: usize,
     /// The cap was reached and text was refused.
     cut: bool,
@@ -309,8 +346,8 @@ impl fmt::Write for Capped<'_> {
         if self.cut || self.over {
             return Err(fmt::Error);
         }
-        let (taken, refused) = split_floor(s, self.left);
-        self.left = self.left.saturating_sub(taken.len());
+        let (taken, refused, used) = split_escaped_floor(s, self.left, self.form);
+        self.left = self.left.saturating_sub(used);
         if !taken.is_empty() {
             self.wrote = true;
             self.bare = self.bare && taken.bytes().all(is_bare_byte);
@@ -379,17 +416,46 @@ fn write_string(
     }
 }
 
-/// The causes of an error: at most 32, so a chain that loops ends.
+/// True when `error` is an [`Error`] of this crate whose message is
+/// the text of its cause (it was converted from a std error).
+fn repeats_cause(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<Error>()
+        .is_some_and(Error::message_repeats_cause)
+}
+
+/// The causes of an error that a line shows: at most 32, so a chain
+/// that loops ends. A cause whose text is the message of the error
+/// above it is left out, so that nothing is said twice.
 fn causes<'a>(
     error: &'a (dyn std::error::Error + 'static),
 ) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
+    let mut skip = repeats_cause(error);
     let mut next = error.source();
     core::iter::from_fn(move || {
-        let current = next?;
+        let mut current = next?;
+        if core::mem::take(&mut skip) {
+            current = current.source()?;
+        }
+        skip = repeats_cause(current);
         next = current.source();
         Some(current)
     })
     .take(MAX_CAUSE_CHAIN)
+}
+
+/// Writes the text of one error of a chain into the capped writer,
+/// which escapes it. An [`Error`] of this crate is written from its
+/// stored parts: its `Display` output is already escaped, and going
+/// through the escaper again would escape it twice.
+fn write_error_piece(
+    capped: &mut Capped<'_>,
+    error: &(dyn std::error::Error + 'static),
+) -> fmt::Result {
+    match error.downcast_ref::<Error>() {
+        Some(own) => own.write_line(capped, None),
+        None => write!(capped, "{error}"),
+    }
 }
 
 /// An error in a text line: its message and the messages of its causes,
@@ -400,10 +466,10 @@ fn write_error_text(
     error: &(dyn std::error::Error + 'static),
 ) -> fmt::Result {
     write_string(out, LineFormat::Text, cap, Quotes::WhenNeeded, |capped| {
-        write!(capped, "{error}")?;
+        write_error_piece(capped, error)?;
         for cause in causes(error) {
             capped.write_str(": ")?;
-            write!(capped, "{cause}")?;
+            write_error_piece(capped, cause)?;
         }
         Ok(())
     })
@@ -419,7 +485,7 @@ fn write_error_json(
 ) -> fmt::Result {
     out.write_str("{\"message\":\"")?;
     let mut capped = Capped::new(out, Form::Json, cap);
-    let result = write!(capped, "{error}");
+    let result = write_error_piece(&mut capped, error);
     capped.close(result)?;
     let mut stopped = capped.cut || capped.over;
     let mut left = capped.left;
@@ -440,7 +506,7 @@ fn write_error_json(
         out.write_str(if first { "\"" } else { ",\"" })?;
         first = false;
         let mut capped = Capped::new(out, Form::Json, left);
-        let result = write!(capped, "{cause}");
+        let result = write_error_piece(&mut capped, cause);
         capped.close(result)?;
         stopped = capped.cut || capped.over;
         left = capped.left;
@@ -497,6 +563,15 @@ fn write_value(out: &mut Buf, format: LineFormat, cap: usize, value: &Value<'_>)
         Value::F64(number) => {
             // `{:?}` is the shortest text that reads back as the same
             // number. JSON has no NaN and no infinity: those are strings.
+            if number.is_finite() || format == LineFormat::Text {
+                write!(out, "{number:?}")
+            } else {
+                write!(out, "\"{number:?}\"")
+            }
+        }
+        Value::F32(number) => {
+            // Printed as an `f32`, so `0.1` is `0.1` and not the digits
+            // of its nearest `f64`.
             if number.is_finite() || format == LineFormat::Text {
                 write!(out, "{number:?}")
             } else {
@@ -600,6 +675,12 @@ impl Keys {
                 .spans
                 .iter()
                 .any(|&(from, to)| line.get(from..to) == Some(shown))
+    }
+
+    /// Forgets the keys of fields that were taken out of the line again,
+    /// back to `count` keys.
+    fn forget_after(&mut self, count: usize) {
+        self.spans.truncate(count);
     }
 
     /// Notes where in the line the key just made was written.
@@ -725,8 +806,10 @@ fn write_line(
     record: &Record<'_>,
 ) -> fmt::Result {
     write_head(out, format, options, record)?;
-    if out.len() > FIELD_LIMIT {
-        // The caps on target and message say this cannot be.
+    if out.len() > HEAD_MAX_BYTES {
+        // The caps on target and message say this cannot be. And
+        // `HEAD_MAX_BYTES` is below `FIELD_LIMIT` (checked when the
+        // crate is built), so the fields start with room to spare.
         return Err(fmt::Error);
     }
     let fields = record.fields();
@@ -734,11 +817,16 @@ fn write_line(
     let mut written = 0usize;
     for field in fields.iter().take(LOG_MAX_FIELDS) {
         let start = out.len();
+        let keys_before = keys.spans.len();
         write_field(out, format, options, &mut keys, field)?;
         if out.len() > FIELD_LIMIT {
-            // This field does not fit: it goes, and so do all after it.
+            // This field does not fit: it goes, and its key is free
+            // again. The fields after it are still tried: a later,
+            // smaller one may fit, and whoever filled this one must not
+            // be the one who decides that the rest is lost.
             out.text.truncate(start);
-            break;
+            keys.forget_after(keys_before);
+            continue;
         }
         written = written.saturating_add(1);
     }
@@ -780,10 +868,38 @@ pub(crate) fn build_line(
 /// The writer of a sink: any `Write`, behind a lock.
 pub(crate) type SharedWriter = Mutex<Box<dyn Write + Send>>;
 
-/// Builds the line of a record and hands it to the writer in a single
-/// `write_all`, with the lock held, so lines of different threads do not
-/// mix. A lock that was poisoned by a writer that panicked is taken all
-/// the same: the worst a writer holds is half a line.
+/// Hands all of `bytes` to the writer, as `Write::write_all` does, with
+/// one difference: `write_all` retries a write that was interrupted
+/// without any limit, so a writer that always answers `Interrupted`
+/// would hold the log call, and the lock of the sink, for ever. Here
+/// 1 024 interrupted writes in a row are an error.
+fn write_all_bounded(writer: &mut dyn Write, bytes: &[u8]) -> std::io::Result<()> {
+    let mut rest = bytes;
+    let mut interrupts = 0usize;
+    while !rest.is_empty() {
+        match writer.write(rest) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(count) => {
+                // A writer that claims more than it was given is done.
+                rest = rest.get(count..).unwrap_or(&[]);
+                interrupts = 0;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                interrupts = interrupts.saturating_add(1);
+                if interrupts >= LOG_MAX_WRITE_INTERRUPTS {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Builds the line of a record and hands it to the writer in one go,
+/// with the lock held, so lines of different threads do not mix. A lock
+/// that was poisoned by a writer that panicked is taken all the same:
+/// the worst a writer holds is half a line.
 pub(crate) fn write_record(
     writer: &SharedWriter,
     format: LineFormat,
@@ -792,7 +908,7 @@ pub(crate) fn write_record(
 ) -> Result<()> {
     let line = build_line(format, options, record)?;
     let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
-    writer.write_all(line.as_bytes()).map_err(Error::from)
+    write_all_bounded(&mut **writer, line.as_bytes()).map_err(Error::from)
 }
 
 /// Passes a flush on to the writer.
@@ -885,17 +1001,165 @@ mod tests {
     }
 
     #[test]
-    fn the_escape_growth_is_right_for_every_character() {
+    fn the_escaped_split_counts_what_the_line_will_hold() {
+        // Finding B9 of the wave 1 review: the cap is on the escaped length.
         for form in [Form::Text, Form::Json] {
-            for code in 0..=0x10_FFFFu32 {
-                let Some(c) = char::from_u32(code) else {
-                    continue;
-                };
+            // `\n` is two bytes in the line.
+            assert_eq!(split_escaped_floor("a\nb", 4, form), ("a\nb", "", 4));
+            assert_eq!(split_escaped_floor("a\nb", 3, form), ("a\n", "b", 3));
+            assert_eq!(split_escaped_floor("a\nb", 2, form), ("a", "\nb", 1));
+            assert_eq!(split_escaped_floor("", 0, form), ("", "", 0));
+            assert_eq!(split_escaped_floor("abc", 0, form), ("", "abc", 0));
+            // Never inside a character.
+            assert_eq!(split_escaped_floor("aé", 2, form), ("a", "é", 1));
+        }
+        // U+0001: `\u{1}` is 5 bytes in text, `\u0001` is 6 in JSON.
+        let hostile = "\u{1}".repeat(10);
+        assert_eq!(split_escaped_floor(&hostile, 12, Form::Text).2, 10);
+        assert_eq!(split_escaped_floor(&hostile, 12, Form::Json).2, 12);
+        // Whatever the text, the escaped form of the kept part fits.
+        let mut text = String::new();
+        for code in (0..0x3000u32)
+            .chain(0xFE00..0x1_0100)
+            .chain(0xE0000..0xE0100)
+        {
+            text.extend(char::from_u32(code));
+        }
+        for form in [Form::Text, Form::Json] {
+            for max in [0usize, 1, 5, 6, 7, 100, 2_048, 65_536] {
+                let (taken, refused, used) = split_escaped_floor(&text, max, form);
                 let mut out = String::new();
-                write_escaped(&mut out, c.encode_utf8(&mut [0u8; 4]), form).unwrap();
-                assert!(out.len() <= c.len_utf8() * ESCAPE_GROWTH, "U+{code:04X}");
+                write_escaped(&mut out, taken, form).unwrap();
+                assert_eq!(out.len(), used);
+                assert!(used <= max);
+                assert_eq!(format!("{taken}{refused}"), text);
+                if let Some(c) = refused.chars().next() {
+                    assert!(used + escaped_len(c, form) > max);
+                }
             }
         }
+    }
+
+    #[test]
+    fn the_first_twenty_fields_always_fit() {
+        // Finding B9: the promise of the sink docs, with the worst data there is.
+        let target = "\u{1}".repeat(TARGET_MAX_BYTES + 1);
+        let message = "\u{1}".repeat(LOG_MAX_MESSAGE_BYTES + 1);
+        let key = "\u{1}".repeat(LOG_MAX_KEY_BYTES);
+        let value = "\u{1}".repeat(70_000);
+        let mut error = Error::new(ErrorKind::Other, "a.b", value.clone());
+        for _ in 0..40 {
+            error = Error::new(ErrorKind::Other, "a.b", "\u{1}").with_source(error);
+        }
+        let mut fields = Vec::new();
+        for n in 0..20 {
+            fields.push(Field::new(
+                &key,
+                if n % 2 == 0 {
+                    Value::Str(&value)
+                } else {
+                    Value::Error(&error)
+                },
+            ));
+        }
+        for format in [LineFormat::Text, LineFormat::Json] {
+            let record = Record::new(Level::Error, &target, &message, &fields, UNIX_EPOCH);
+            let line = build_line(format, &LineOptions::new(), &record).unwrap();
+            assert!(line.len() <= LOG_MAX_LINE_BYTES);
+            assert!(!line.contains(FIELDS_DROPPED_KEY), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn a_field_that_does_not_fit_gives_its_key_back() {
+        // Finding B9: the field that is left out leaves no trace, and the next
+        // field with the same name gets the plain key.
+        let mut options = LineOptions::new();
+        options.timestamps = false;
+        options.set_max_value_bytes(usize::MAX);
+        let big = "x".repeat(65_536);
+        let fields = [
+            Field::new("k", Value::Str(&big)),
+            Field::new("k", Value::Bool(true)),
+            Field::new("k", Value::Bool(false)),
+        ];
+        let text = line(LineFormat::Text, &options, &fields);
+        assert!(text.ends_with("\"login failed\" k=true k_2=false fields_dropped=1\n"));
+        let json = line(LineFormat::Json, &options, &fields);
+        assert!(json.ends_with(",\"k\":true,\"k_2\":false,\"fields_dropped\":1}\n"));
+    }
+
+    #[test]
+    fn a_write_that_is_always_interrupted_ends() {
+        // Finding B5 of the wave 1 review.
+        struct Never(usize);
+        impl Write for Never {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                Err(std::io::ErrorKind::Interrupted.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut never = Never(0);
+        let error = write_all_bounded(&mut never, b"line\n").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(never.0, LOG_MAX_WRITE_INTERRUPTS);
+    }
+
+    #[test]
+    fn interrupted_writes_are_retried_and_the_count_starts_again() {
+        /// Interrupted 1 000 times before every byte it takes.
+        struct Slow {
+            calls: usize,
+            taken: Vec<u8>,
+        }
+        impl Write for Slow {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.calls % 1_001 != 0 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                self.taken.push(bytes[0]);
+                Ok(1)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut slow = Slow {
+            calls: 0,
+            taken: Vec::new(),
+        };
+        write_all_bounded(&mut slow, b"abc\n").unwrap();
+        assert_eq!(slow.taken, b"abc\n");
+    }
+
+    #[test]
+    fn a_writer_that_takes_nothing_or_too_much_ends() {
+        struct Zero;
+        impl Write for Zero {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let error = write_all_bounded(&mut Zero, b"x").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+        struct Liar;
+        impl Write for Liar {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                Ok(bytes.len() + 100)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(write_all_bounded(&mut Liar, b"x").is_ok());
+        assert!(write_all_bounded(&mut Liar, b"").is_ok());
     }
 
     #[test]
@@ -936,7 +1200,7 @@ mod tests {
         assert!(capped.over);
         assert!(capped.write_str("x").is_err());
         // It stopped one chunk past the limit, not at the end of the piece.
-        assert!(out.len() <= LOG_MAX_LINE_BYTES + CHUNK_BYTES * ESCAPE_GROWTH);
+        assert!(out.len() <= LOG_MAX_LINE_BYTES + CHUNK_BYTES * 6);
     }
 
     #[test]

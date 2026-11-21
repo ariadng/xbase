@@ -7,8 +7,37 @@
 //!
 //! Every string that xbase puts into an error text or a log line goes
 //! through this file. After escaping, a string holds no character that
-//! could start a new line, drive a terminal, change the direction of text
-//! or hide from a reader.
+//! could start a new line, drive a terminal or change the direction of
+//! text, and none of the invisible characters listed at
+//! [`is_unsafe_char`]. That list is the whole promise: it is not "every
+//! character a reader cannot see".
+//!
+//! # The set, and where it differs from the proposal
+//!
+//! Proposal 5.7 lists: the C0 controls, DEL, the C1 controls, U+2028,
+//! U+2029, the direction controls, U+200B to U+200D, U+2060, U+FEFF,
+//! U+FFF9 to U+FFFB and the tag block. The orchestrator widened the set
+//! on purpose by characters that print as nothing or as a blank and
+//! could hide text from a reader: U+00AD, U+034F, U+115F, U+1160,
+//! U+17B4, U+17B5, U+180B to U+180F, U+2061 to U+2064, U+206A to U+206F,
+//! U+3164 and U+FFA0.
+//!
+//! Deliberately **not** in the set, and so written as they are:
+//!
+//! - the variation selectors, U+FE00 to U+FE0F and U+E0100 to U+E01EF:
+//!   emoji and CJK text need them;
+//! - spaces of every kind (U+00A0, U+2000 to U+200A, U+202F, U+205F,
+//!   U+3000); in a text log line they are inside quotes;
+//! - the other format characters (U+0600 to U+0605, U+06DD, U+070F,
+//!   U+110BD, U+1D173 to U+1D17A), U+2800, U+FFFC, non-characters and
+//!   private-use characters.
+//!
+//! None of these can break a line or change the direction of text.
+//!
+//! `tests/common` holds its own copy of the set (`first_unsafe_char`),
+//! so that a test does not check the escaper against itself. The two
+//! must be changed together; `tests/common_check.rs` compares the copy
+//! with the ranges written out here.
 //!
 //! There are three forms. All three escape the unsafe characters of
 //! [`is_unsafe_char`] and the backslash.
@@ -105,6 +134,26 @@ fn write_one(out: &mut impl fmt::Write, c: char, form: Form) -> fmt::Result {
     }
 }
 
+/// How many bytes `c` takes in the given escaped form: what
+/// [`write_escaped`] writes for it. The log caps count with this.
+pub(crate) fn escaped_len(c: char, form: Form) -> usize {
+    if !needs_escape(c, form) {
+        return c.len_utf8();
+    }
+    match (c, form) {
+        ('\n' | '\r' | '\t' | '\\' | '"', _) => 2,
+        ('\u{08}' | '\u{0C}', Form::Json) => 2,
+        // `\uXXXX` for each UTF-16 unit.
+        (_, Form::Json) => c.len_utf16().saturating_mul(6),
+        // `\u{` and `}` around the hex digits, at least one digit.
+        (_, _) => {
+            let bits = 32u32.saturating_sub(u32::from(c).leading_zeros()).max(1);
+            let digits = bits.div_ceil(4);
+            usize::try_from(digits).unwrap_or(8).saturating_add(4)
+        }
+    }
+}
+
 /// Writes `s` to `out` in the given escaped form.
 pub(crate) fn write_escaped(out: &mut impl fmt::Write, s: &str, form: Form) -> fmt::Result {
     // Runs of characters that need no escape are written in one piece.
@@ -175,7 +224,8 @@ mod tests {
         out
     }
 
-    /// The escape set of proposal 5.7, written out range by range.
+    /// The escape set of proposal 5.7 and the characters the orchestrator
+    /// added to it, written out range by range.
     fn in_escape_set(cp: u32) -> bool {
         const RANGES: &[(u32, u32)] = &[
             (0x0000, 0x001F),
@@ -204,6 +254,21 @@ mod tests {
             (0xE0000, 0xE007F),
         ];
         RANGES.iter().any(|&(low, high)| (low..=high).contains(&cp))
+    }
+
+    #[test]
+    fn the_escaped_length_is_what_is_written_for_every_character() {
+        for form in FORMS {
+            for code in 0..=0x10_FFFFu32 {
+                let Some(c) = char::from_u32(code) else {
+                    continue;
+                };
+                let written = esc(c.encode_utf8(&mut [0u8; 4]), form);
+                assert_eq!(escaped_len(c, form), written.len(), "U+{code:04X} {form:?}");
+                // No character grows to more than 12 bytes.
+                assert!(written.len() <= 12);
+            }
+        }
     }
 
     /// Reads a JSON string body back, the slow and obvious way.

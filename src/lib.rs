@@ -8,13 +8,23 @@
 //! return its [`Error`], log through its [`mod@log`] module and take their
 //! IDs and encodings from it.
 //!
-//! # State of the work
+//! # What is in it
 //!
-//! The foundation is written: [`Error`] and everything in [`mod@error`],
-//! [`Secret`] and [`Wipe`], [`ct::eq`], and the base of [`mod@log`]. The
-//! other modules are in place with their final signatures, and their
-//! functions return an error with the code `xbase.internal` and the
-//! message `not implemented` until their packages land.
+//! - [`Error`], [`ErrorKind`], [`Result`], [`Context`] and the rest of
+//!   [`mod@error`]: one error type for the whole family, with a kind to
+//!   branch on, a stable text code, context frames, attributes and a
+//!   cause.
+//! - [`Secret`] and [`Wipe`], and [`ct::eq`], for values that must not
+//!   leak.
+//! - [`mod@hex`], [`mod@base64`] and [`mod@base32`]: strict by default,
+//!   lenient only by name.
+//! - [`mod@random`]: bytes, integers, ranges, shuffling, choosing and
+//!   tokens from the random source of the kernel, or an error.
+//! - [`Uuid`] (versions 4, 7 and 8, and parsing of every version) and
+//!   [`Ulid`], with generators that keep IDs in order.
+//! - [`mod@log`]: levels, records with fields, text and JSON lines, a
+//!   logger for the program and one per thread for tests. Off until the
+//!   program turns it on.
 //!
 //! # Rules
 //!
@@ -28,12 +38,20 @@
 //!
 //! # Limits, said plainly
 //!
-//! - Constant time ([`ct::eq`], and the codecs when written) is written
-//!   into the code, not proven on machine code. Safe Rust has no way to
-//!   forbid the compiler from adding a branch.
+//! - Constant time ([`ct::eq`] and the codecs) is written into the
+//!   code, not proven on machine code. Safe Rust has no way to forbid
+//!   the compiler from adding a branch.
 //! - Wiping a [`Secret`] is best effort. Copies made before the wipe, by
 //!   moves or by the allocator, are not reached.
 //! - With `panic = "abort"`, a panic inside a log sink cannot be caught.
+//! - "No public function panics" is a promise about the code of xbase.
+//!   Where xbase runs code of the caller (the `Display` or `Drop` of a
+//!   cause held by an [`Error`], a writer, a sink), a panic raised
+//!   *there* is caught inside a log call and nowhere else. An `Err`
+//!   returned by such a `Display` is never turned into a panic.
+//! - Random numbers come from `/dev/urandom` on Unix. On Windows and
+//!   wasm the random functions return an error; IDs can still be built
+//!   from bytes the caller supplies.
 //! - On Linux with memory overcommit, an allocation can succeed and the
 //!   program be killed later.
 //!
