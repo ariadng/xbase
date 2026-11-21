@@ -1,0 +1,13 @@
+# Every `allow(...)` / `expect(...)` attribute in library code (src/, outside
+# test modules) that names a clippy lint, as:  <path> <lint> <count>
+#
+# tools/check.sh fails when the code and this list differ in either
+# direction. Adding a line is a reviewed decision: say why next to the
+# attribute, and for clippy::arithmetic_side_effects put a `// Range proof:`
+# comment directly above it (check.sh requires one).
+
+# `UuidV7Generator::next` and `UlidGenerator::next`: the name is fixed by
+# the plan (proposal 3.5 and 3.6). They are not iterators: each call can
+# fail, and the sequence never ends.
+src/ulid/monotonic.rs clippy::should_implement_trait 1
+src/uuid/v7.rs clippy::should_implement_trait 1
