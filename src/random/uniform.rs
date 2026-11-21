@@ -563,6 +563,91 @@ pub(crate) mod tests {
         assert_eq!(signed(unsigned(i64::MIN)), i64::MIN);
     }
 
+    /// Feeds every value of the masked width of a span of `count`
+    /// values once, each with other bits above the mask, and gives back
+    /// what `draw_one` made of them: `count` results.
+    fn feed_every_masked_value(
+        count: u64,
+        mut draw_one: impl FnMut(&mut Draw<Values>) -> u64,
+    ) -> Vec<u64> {
+        let bits = mask_bits(count);
+        let width = 1u64 << bits;
+        let mut noise = SplitMix(count);
+        let fed: Vec<u64> = (0..width)
+            .map(|value| noise.next().checked_shl(bits).unwrap_or(0) | value)
+            .collect();
+        // After the fed values: one that is always rejected, or for a
+        // power of two (nothing is rejected) a fixed one.
+        let mut draw = Draw::new(Values::new(fed, width - 1));
+        (0..count).map(|_| draw_one(&mut draw)).collect()
+    }
+
+    #[test]
+    fn ranges_at_the_ends_of_the_type_are_exactly_uniform() {
+        // R7, R8, R9
+        // Spans that touch `u64::MAX`, `i64::MIN` and `i64::MAX`: with
+        // every masked value fed once, each value of the range comes out
+        // exactly once, in rising order, and nothing overflows.
+        let top = u64::MAX;
+        let half = 1u64 << 63;
+        for (low, high) in [
+            (0, 0),
+            (5, 5),
+            (top, top),
+            (top - 1, top),
+            (top - 2, top),
+            (top - 6, top),
+            (top - 255, top),
+            (top - 256, top),
+            (0, 6),
+            (1, 6),
+            (half, half + 4),
+            (half - 3, half + 3),
+        ] {
+            let count = high - low + 1;
+            let results =
+                feed_every_masked_value(count, |draw| between_from(draw, low, high).unwrap());
+            let expected: Vec<u64> = (0..count).map(|step| low + step).collect();
+            assert_eq!(results, expected, "{low}..={high}");
+        }
+        let (min, max) = (i64::MIN, i64::MAX);
+        for (low, high) in [
+            (min, min),
+            (max, max),
+            (min, min + 4),
+            (min, min + 256),
+            (max - 4, max),
+            (max - 256, max),
+            (-3, 3),
+            (-1, 1),
+            (-1, 0),
+            (0, 0),
+        ] {
+            let count = high.abs_diff(low) + 1;
+            let results = feed_every_masked_value(count, |draw| {
+                let value = between_i64_from(draw, low, high).unwrap();
+                assert!(low <= value && value <= high, "{low}..={high}: {value}");
+                value.abs_diff(low)
+            });
+            let expected: Vec<u64> = (0..count).collect();
+            assert_eq!(results, expected, "{low}..={high}");
+        }
+        // The whole range of each type passes the 64 bits through, one
+        // to one.
+        let mut draw = draw_of([0, 1, top, half, half - 1]);
+        for expected in [0, 1, top, half, half - 1] {
+            assert_eq!(between_from(&mut draw, 0, top).unwrap(), expected);
+        }
+        let mut draw = draw_of([0, 1, top, half, half - 1]);
+        for expected in [min, min + 1, max, 0, -1] {
+            assert_eq!(between_i64_from(&mut draw, min, max).unwrap(), expected);
+        }
+        // One short of the whole range: only the top value is rejected.
+        let mut draw = draw_of([top, top - 1, top, 0]);
+        assert_eq!(below_from(&mut draw, top).unwrap(), top - 1);
+        assert_eq!(below_from(&mut draw, top).unwrap(), 0);
+    }
+
     #[test]
     fn results_are_always_in_range() {
         // Property 8 of the test plan: the test generator as the source.

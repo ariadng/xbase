@@ -859,3 +859,323 @@ fn length_functions_at_the_limits() {
         }
     }
 }
+
+// ---------------------------------------------------------------------
+// Every option set against a plain reference that also names the error:
+// the code and the position, with the rules in the order of the
+// documents (first bad character, length, padding, unused bits). And
+// the rules for output buffers, for every size of buffer. (Review of
+// wave 1: the option matrix, the buffer sweep, and the order of checks
+// pinned by tests.)
+// ---------------------------------------------------------------------
+
+/// What a decoder says about a text: the bytes, or the code of the
+/// error and the position it carries.
+type Verdict = Result<Vec<u8>, (&'static str, Option<u64>)>;
+
+impl Model {
+    /// The verdict on a text, rule by rule, in plain code.
+    fn verdict(&self, text: &[u8]) -> Verdict {
+        // The characters that count, each with its place in the text.
+        let chars: Vec<(usize, u8)> = text
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, c)| !(self.skip_space && matches!(c, b' ' | b'\t' | b'\r' | b'\n')))
+            .collect();
+        // With Crockford's alphabet and padding forbidden, `=` is just a
+        // character that is not in the alphabet.
+        let reads_padding = !(self.crockford && self.padding == Padding::Forbidden);
+        let pads = if reads_padding {
+            chars.iter().rev().take_while(|&&(_, c)| c == b'=').count()
+        } else {
+            0
+        };
+        let symbols = &chars[..chars.len() - pads];
+        // 1. The first bad character.
+        let mut values = Vec::new();
+        for &(place, c) in symbols {
+            match self.value(c) {
+                Some(value) => values.push(u32::from(value)),
+                None => return Err((CODES[1], Some(place as u64))),
+            }
+        }
+        // 2. The length, padding counted.
+        if matches!(chars.len() % 8, 1 | 3 | 6) {
+            return Err((CODES[0], None));
+        }
+        // 3. The padding.
+        let right_pads = match symbols.len() % 8 {
+            0 => Some(0),
+            2 => Some(6),
+            4 => Some(4),
+            5 => Some(3),
+            7 => Some(1),
+            _ => None,
+        };
+        let complete = right_pads == Some(pads);
+        let padding_ok = match self.padding {
+            Padding::Required => complete,
+            Padding::Forbidden => pads == 0,
+            Padding::Optional => complete || pads == 0,
+            _ => unreachable!("a padding rule this test does not know"),
+        };
+        if !padding_ok {
+            return Err((CODES[2], None));
+        }
+        // 4. The bits: five for each value, whole bytes out, zeros left.
+        let mut out = Vec::new();
+        let mut bits = 0u32;
+        let mut count = 0u32;
+        for value in values {
+            bits = (bits << 5) | value;
+            count += 5;
+            if count >= 8 {
+                count -= 8;
+                out.push((bits >> count) as u8);
+                bits &= (1 << count) - 1;
+            }
+        }
+        if bits != 0 {
+            return Err((CODES[3], None));
+        }
+        Ok(out)
+    }
+}
+
+/// The six presets as they are, and every mix of options: 78 codecs.
+fn every_option_set() -> Vec<Model> {
+    let mut all = presets().to_vec();
+    all.extend(all_codecs());
+    assert_eq!(all.len(), 78);
+    all
+}
+
+/// One text through every option set: `decode` and `decode_into` give
+/// the verdict of the reference, and a failed `decode_into` leaves
+/// zeros in the whole buffer.
+fn check_option_sets(models: &[Model], text: &[u8]) {
+    for model in models {
+        let expected = model.verdict(text);
+        // The older model of this file must say the same about "valid".
+        assert_eq!(model.decode(text), expected.clone().ok(), "{model:?}");
+        let got = model.codec.decode(text).map_err(|error| {
+            let code = CODES
+                .iter()
+                .find(|&&code| code == error.code())
+                .unwrap_or_else(|| panic!("a code no decoder may give: {error:?}"));
+            (*code, error.position())
+        });
+        assert_eq!(got, expected, "{} {:?} {text:?}", model.name, model.codec);
+        let mut out = vec![0x5Au8; model.codec.decoded_len_max(text.len()) + 2];
+        match model.codec.decode_into(text, &mut out).map(<[u8]>::len) {
+            Ok(written) => {
+                let bytes = expected.expect("decode_into took bad text");
+                assert_eq!(&out[..written], bytes.as_slice(), "{model:?} {text:?}");
+                assert!(out[written..].iter().all(|&b| b == 0x5A), "{model:?}");
+            }
+            Err(error) => {
+                let wanted = expected.expect_err("decode_into refused good text");
+                assert_eq!(
+                    (error.code(), error.position()),
+                    wanted,
+                    "{model:?} {text:?}"
+                );
+                assert!(out.iter().all(|&b| b == 0), "{model:?} {text:?}");
+            }
+        }
+    }
+}
+
+/// Bytes of every kind a decoder tells apart: symbols of each alphabet
+/// with and without unused bits, the symbols next to the ranges, lower
+/// case, Crockford's look-alikes and `U`, padding, the four kinds of
+/// white space and two that are not, and bytes that are not text.
+const KINDS: &[u8] = b"AMZ0123789IiLlOoUuVWaz=- \t\r\n\x0b\x0c\x00\x7f\x80\xff!@[`{/:";
+
+#[test]
+fn every_option_set_agrees_with_the_reference_on_two_bytes() {
+    // Every text of one byte, and every text of two bytes where one of
+    // the two is of a chosen kind and the other is any of the 256.
+    let models = every_option_set();
+    for a in 0..=255u8 {
+        check_option_sets(&models, &[a]);
+        for &b in KINDS {
+            check_option_sets(&models, &[a, b]);
+            check_option_sets(&models, &[b, a]);
+        }
+    }
+}
+
+/// Every text of two bytes whose first byte is in `first`, over all 256
+/// values. In parts, so that the parts run side by side.
+fn option_sets_on_all_two_bytes(first: std::ops::RangeInclusive<u8>) {
+    let models = every_option_set();
+    for a in first {
+        for b in 0..=255u8 {
+            check_option_sets(&models, &[a, b]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "65 536 texts for each of 78 codecs: run with --release -- --ignored"]
+fn every_option_set_agrees_with_the_reference_on_all_two_bytes_1() {
+    option_sets_on_all_two_bytes(0..=127);
+}
+
+#[test]
+#[ignore = "65 536 texts for each of 78 codecs: run with --release -- --ignored"]
+fn every_option_set_agrees_with_the_reference_on_all_two_bytes_2() {
+    option_sets_on_all_two_bytes(128..=255);
+}
+
+/// Calls `visit` with every text of `min_len` to `max_len` symbols.
+fn for_every_text(symbols: &[u8], min_len: usize, max_len: usize, mut visit: impl FnMut(&[u8])) {
+    for len in min_len..=max_len {
+        let mut places = vec![0usize; len];
+        let mut text = vec![symbols[0]; len];
+        'texts: loop {
+            visit(&text);
+            let mut at = len;
+            loop {
+                if at == 0 {
+                    break 'texts;
+                }
+                at -= 1;
+                places[at] += 1;
+                if places[at] < symbols.len() {
+                    text[at] = symbols[places[at]];
+                    break;
+                }
+                places[at] = 0;
+                text[at] = symbols[0];
+            }
+        }
+    }
+}
+
+#[test]
+fn every_option_set_agrees_with_the_reference_on_short_texts() {
+    let models = every_option_set();
+    check_option_sets(&models, b"");
+    // A small set with each kind of character: a symbol of every
+    // alphabet with unused bits (`M`), one with none in two alphabets
+    // (`0`) and in the third (`A`), padding, white space, rubbish, and a
+    // lower-case letter that is also one of Crockford's look-alikes.
+    for_every_text(b"M0A= !l", 3, 5, |text| check_option_sets(&models, text));
+    // Six to nine characters, the other lengths that the rule for
+    // lengths is about, over fewer symbols.
+    for_every_text(b"M0=!", 6, 6, |text| check_option_sets(&models, text));
+    for_every_text(b"M=", 7, 9, |text| check_option_sets(&models, text));
+}
+
+#[test]
+fn every_option_set_agrees_with_the_reference_on_changed_texts() {
+    // Longer ones: valid text of each preset, changed a little.
+    let models = every_option_set();
+    let mut rng = Rng::new(common::DEFAULT_SEED ^ 21);
+    for _ in 0..150 {
+        let data = rng.byte_string();
+        for preset in presets() {
+            let mut text = preset.codec.encode(&data).unwrap().into_bytes();
+            for _ in 0..rng.range(0, 3) {
+                text = mutate::any(&mut rng, &text);
+            }
+            check_option_sets(&models, &text);
+        }
+    }
+}
+
+#[test]
+fn every_buffer_size_from_nothing_to_more_than_enough() {
+    let mut rng = Rng::new(common::DEFAULT_SEED ^ 23);
+    for len in 0..=23usize {
+        let data = rng.bytes(len);
+        for model in every_option_set() {
+            let codec = model.codec;
+            let text = codec.encode(&data).unwrap();
+            // Encoding: a buffer that is too small is left as it was.
+            for size in 0..=text.len() + 2 {
+                let mut out = vec![0x5Au8; size];
+                match codec.encode_into(&data, &mut out).map(str::len) {
+                    Ok(written) => {
+                        assert!(size >= text.len(), "{model:?} {size}");
+                        assert_eq!(&out[..written], text.as_bytes(), "{model:?}");
+                        assert!(out[written..].iter().all(|&b| b == 0x5A), "{model:?}");
+                    }
+                    Err(error) => {
+                        assert!(size < text.len(), "{model:?} {size}");
+                        assert_eq!(error.code(), "xbase.encoding.buffer_too_small");
+                        assert_eq!(error.attr("needed"), Some(&xbase::Attr::from(text.len())));
+                        assert_eq!(error.attr("got"), Some(&xbase::Attr::from(size)));
+                        assert!(out.iter().all(|&b| b == 0x5A), "{model:?} {size}");
+                    }
+                }
+            }
+            // Decoding. A codec whose padding rule was set against its
+            // own encoder refuses its own text: that is bad text, and
+            // bad text is never told that its buffer is too small.
+            let own_text_is_read = codec.decode(&text).is_ok();
+            for size in 0..=len + 2 {
+                let mut out = vec![0x5Au8; size];
+                match codec
+                    .decode_into(text.as_bytes(), &mut out)
+                    .map(<[u8]>::len)
+                {
+                    Ok(written) => {
+                        assert!(own_text_is_read && size >= len, "{model:?} {size}");
+                        assert_eq!(&out[..written], data.as_slice(), "{model:?}");
+                        assert!(out[written..].iter().all(|&b| b == 0x5A), "{model:?}");
+                    }
+                    Err(error) if own_text_is_read => {
+                        assert!(size < len, "{model:?} {size}");
+                        assert_eq!(error.code(), "xbase.encoding.buffer_too_small");
+                        assert_eq!(error.attr("needed"), Some(&xbase::Attr::from(len)));
+                        assert_eq!(error.attr("got"), Some(&xbase::Attr::from(size)));
+                        assert!(out.iter().all(|&b| b == 0), "{model:?} {size}");
+                    }
+                    Err(error) => {
+                        assert_eq!(error.code(), "xbase.base32.invalid_padding");
+                        assert!(out.iter().all(|&b| b == 0), "{model:?} {size}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_shared_errors_have_the_wording_of_the_other_codecs() {
+    // Review finding A7: one text for each code of the `xbase.encoding`
+    // group, whatever codec gives it.
+    let mut none = [0u8; 0];
+    let error = STANDARD.encode_into(b"f", &mut none).unwrap_err();
+    assert_eq!(error.message(), "the output buffer is too small");
+    assert_eq!(
+        error.message(),
+        xbase::hex::LOWER
+            .encode_into(b"f", &mut none)
+            .unwrap_err()
+            .message()
+    );
+    let error = STANDARD.decode_into(b"MY======", &mut none).unwrap_err();
+    assert_eq!(error.message(), "the output buffer is too small");
+    assert_eq!(
+        error.message(),
+        xbase::base64::STANDARD
+            .decode_into(b"Zg==", &mut none)
+            .unwrap_err()
+            .message()
+    );
+    let error = STANDARD.encoded_len(usize::MAX).unwrap_err();
+    assert_eq!(error.code(), "xbase.encoding.too_long");
+    assert_eq!(
+        error.message(),
+        "the encoded length does not fit the address space"
+    );
+    assert_eq!(
+        error.message(),
+        xbase::hex::encoded_len(usize::MAX).unwrap_err().message()
+    );
+}

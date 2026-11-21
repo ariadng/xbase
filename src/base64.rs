@@ -5,6 +5,11 @@
 //! Base64 text, as in RFC 4648: the standard and the URL-safe alphabet,
 //! with and without padding.
 //!
+//! **No preset reads more than one spelling.** Only the named options
+//! [`Base64::decode_padding`] and [`Base64::ignore_whitespace`] do. With
+//! one of them set, two texts can give the same bytes: compare decoded
+//! bytes, never text.
+//!
 //! # Rules
 //!
 //! - Decoding is canonical: a preset accepts exactly the text its
@@ -13,17 +18,16 @@
 //!   the unused bits of the last character (`"Zh=="` is an error,
 //!   `"Zg=="` is `f`), and no white space. So no two texts decode to the
 //!   same bytes, and text can be compared or signed as it is.
-//! - Lenient reading is by name only: [`Base64::decode_padding`] and
-//!   [`Base64::ignore_whitespace`]. With one of them set, two texts can
-//!   give the same bytes: compare decoded bytes, never text. There is no
-//!   option to accept non-zero trailing bits or a mixed alphabet.
+//! - Lenient reading is by name only, with the two options above. There
+//!   is no option to accept non-zero trailing bits or a mixed alphabet.
 //! - Errors carry a code and, for a bad character, its byte position in
 //!   the text as given (white space counted) as the attribute
 //!   `position`. They never carry the character or any other part of the
 //!   input.
-//! - [`Base64::decode_into`] sets the whole output buffer to zero on any
-//!   error, so no half-decoded secret stays in it.
-//!   [`Base64::encode_into`] does not touch a buffer that is too short.
+//! - [`Base64::decode_into`] sets the whole output buffer to zero on
+//!   every error, a buffer that is too small included, so no
+//!   half-decoded secret stays in it. [`Base64::encode_into`] writes
+//!   nothing into a buffer that is too small.
 //! - Lengths are computed with checked arithmetic
 //!   (`xbase.encoding.too_long`), and memory that is refused is an error
 //!   (`xbase.alloc.failed`), never a crash. Decoding allocates once, and
@@ -31,23 +35,38 @@
 //!
 //! # Order of checks when decoding
 //!
-//! "Characters" below means the text without the white space that
+//! The first rule that the text breaks gives the error. "Characters"
+//! below means the text without the white space that
 //! [`Base64::ignore_whitespace`] skips. The `=` characters at the very
-//! end are the padding; everything before them is data.
+//! end of the text are the padding; everything before them is data.
 //!
-//! 1. The number of characters. One more than a multiple of four is
-//!    `xbase.base64.invalid_length`, whatever the characters are. So
-//!    `"Zm9v\n"`, five characters, is an `invalid_length` with a strict
-//!    preset, not an `invalid_char`.
-//! 2. For [`Base64::decode_into`], the room in the output buffer:
-//!    `xbase.encoding.buffer_too_small`.
-//! 3. The first data character outside the alphabet, lowest position
-//!    first: `xbase.base64.invalid_char`. An `=` with data after it is
-//!    such a character, and so is white space that is not skipped.
-//! 4. The padding: `xbase.base64.invalid_padding` when it is missing,
+//! 1. The characters. The first data character outside the alphabet,
+//!    lowest position first, is `xbase.base64.invalid_char`. White space
+//!    that is not skipped is such a character, and so is an `=` that has
+//!    anything but `=` after it. So `"Zm9v\n"` is an `invalid_char` at
+//!    position 4 with a strict preset, not an `invalid_length`.
+//! 2. The length. A number of characters, padding counted, that is one
+//!    more than a multiple of four is `xbase.base64.invalid_length`.
+//! 3. The padding: `xbase.base64.invalid_padding` when it is missing,
 //!    too short, too long, or there at all with [`Padding::Forbidden`].
-//! 5. The unused bits of the last data character:
-//!    `xbase.base64.trailing_bits`.
+//! 4. The unused bits of the last data character:
+//!    `xbase.base64.trailing_bits` when they are not zero.
+//! 5. For [`Base64::decode_into`] only, and only for text that passed
+//!    every rule above: the room in the output buffer,
+//!    `xbase.encoding.buffer_too_small`. Bad text is always reported as
+//!    bad text, whatever the size of the buffer is.
+//!
+//! # Errors
+//!
+//! | Code | When |
+//! |---|---|
+//! | `xbase.base64.invalid_char` | A character outside the alphabet, white space that is not skipped, or `=` before the end of the text. Attribute `position`: the byte position in the text as given. |
+//! | `xbase.base64.invalid_length` | The text, counted with its `=` and without skipped white space, has a length modulo 4 of 1. No base64 text has such a length. |
+//! | `xbase.base64.invalid_padding` | Missing, incomplete, extra or forbidden `=` at the end. |
+//! | `xbase.base64.trailing_bits` | The unused bits of the last character are not zero. |
+//! | `xbase.encoding.buffer_too_small` | An output buffer is too small. Attributes `needed` and `got`. |
+//! | `xbase.encoding.too_long` | The length of the text does not fit in `usize`. |
+//! | `xbase.alloc.failed` | Memory was refused. |
 //!
 //! # Constant time
 //!
@@ -90,9 +109,12 @@
 //! # Ok::<(), xbase::Error>(())
 //! ```
 
-use crate::error::{Error, ErrorKind, Result, codes};
+use crate::error::{Error, Result, codes};
 use crate::util::alloc::vec_with_capacity;
 use crate::util::alphabet::{mask_eq, mask_in_range};
+use crate::util::codec::{
+    decode_to_vec, encode_room, finish_decode_into, is_whitespace, too_long, written_text,
+};
 use crate::util::internal;
 
 pub use crate::padding::Padding;
@@ -125,6 +147,11 @@ pub struct Base64 {
 
 /// `A-Z a-z 0-9 + /`; padding is written and required.
 ///
+/// The padding rule of the decoder can be changed with
+/// [`Base64::decode_padding`]. With [`Padding::Forbidden`] this codec
+/// then refuses the padded text it writes itself; with
+/// [`Padding::Optional`] it reads both forms.
+///
 /// # Examples
 ///
 /// ```
@@ -145,6 +172,11 @@ pub const STANDARD: Base64 = Base64 {
 
 /// `A-Z a-z 0-9 + /`; padding is not written and is forbidden.
 ///
+/// The padding rule of the decoder can be changed with
+/// [`Base64::decode_padding`]. With [`Padding::Required`] this codec
+/// then refuses the unpadded text it writes itself; with
+/// [`Padding::Optional`] it reads both forms.
+///
 /// # Examples
 ///
 /// ```
@@ -163,6 +195,11 @@ pub const STANDARD_NO_PAD: Base64 = Base64 {
 };
 
 /// `A-Z a-z 0-9 - _`; padding is written and required.
+///
+/// The padding rule of the decoder can be changed with
+/// [`Base64::decode_padding`]. With [`Padding::Forbidden`] this codec
+/// then refuses the padded text it writes itself; with
+/// [`Padding::Optional`] it reads both forms.
 ///
 /// # Examples
 ///
@@ -184,6 +221,11 @@ pub const URL_SAFE: Base64 = Base64 {
 
 /// `A-Z a-z 0-9 - _`; padding is not written and is forbidden.
 ///
+/// The padding rule of the decoder can be changed with
+/// [`Base64::decode_padding`]. With [`Padding::Required`] this codec
+/// then refuses the unpadded text it writes itself; with
+/// [`Padding::Optional`] it reads both forms.
+///
 /// # Examples
 ///
 /// ```
@@ -204,6 +246,8 @@ pub const URL_SAFE_NO_PAD: Base64 = Base64 {
 /// The public facts about a text, found before any character is decoded:
 /// lengths and the padding count.
 struct Shape {
+    /// All characters: the text without skipped white space.
+    chars: usize,
     /// Data characters: the text without skipped white space and without
     /// the `=` characters at its end.
     data_chars: usize,
@@ -211,11 +255,6 @@ struct Shape {
     padding: usize,
     /// The bytes the data characters hold.
     decoded_len: usize,
-}
-
-/// True for the four characters `ignore_whitespace` skips.
-fn is_space(c: u8) -> bool {
-    matches!(c, b' ' | b'\t' | b'\r' | b'\n')
 }
 
 /// The bytes held by `chars` data characters. Never overflows.
@@ -228,33 +267,11 @@ fn bytes_of_chars(chars: usize) -> usize {
     (chars / 4).saturating_mul(3).saturating_add(tail)
 }
 
-/// The error for a failed length computation.
-fn too_long() -> Error {
-    Error::new(
-        ErrorKind::LimitExceeded,
-        codes::ENCODING_TOO_LONG,
-        "the encoded length does not fit the address space",
-    )
-}
-
-/// The error for an output buffer that is too short.
-fn buffer_too_small(needed: usize, got: usize) -> Error {
-    Error::invalid_argument(
-        codes::ENCODING_BUFFER_TOO_SMALL,
-        "the output buffer is too short",
-    )
-    .with_attr("needed", needed)
-    .with_attr("got", got)
-}
-
-/// The error for a state the encoder cannot reach. The bytes are dropped
-/// with the cause, so the error carries no data.
-fn not_ascii() -> Error {
-    internal("base64: the encoder wrote a byte that is not ASCII")
-}
+/// The message of the error for a state the encoder cannot reach.
+const NOT_ASCII: &str = "base64: the encoder wrote a byte that is not ASCII";
 
 /// Writes one byte to the next free place of the output. Gives `false`
-/// when there is none, which the callers rule out beforehand.
+/// when there is none.
 fn put<'a>(slots: &mut impl Iterator<Item = &'a mut u8>, byte: u8) -> bool {
     match slots.next() {
         Some(slot) => {
@@ -273,6 +290,23 @@ impl Base64 {
     /// complete and correct padding, never a part of it. Two texts then
     /// decode to the same bytes: compare decoded bytes, never text.
     ///
+    /// **This can make a codec that refuses its own output.** Only the
+    /// decoder changes, so the rule and the encoder can disagree:
+    ///
+    /// | Preset | `Required` | `Forbidden` | `Optional` |
+    /// |---|---|---|---|
+    /// | [`STANDARD`], [`URL_SAFE`] (write padding) | the preset itself | **refuses its own output** when the text has padding | reads its own output, and text without padding |
+    /// | [`STANDARD_NO_PAD`], [`URL_SAFE_NO_PAD`] (write none) | **refuses its own output** when the text would need padding | the preset itself | reads its own output, and text with padding |
+    ///
+    /// "When the text has padding" is every length of data that is not a
+    /// multiple of three. The two combinations in bold are of no use for
+    /// a round trip: such a codec fails with
+    /// `xbase.base64.invalid_padding` on text it wrote itself. They are
+    /// allowed because they have one honest use, a decoder for text from
+    /// elsewhere that is stricter than the encoder beside it. They are
+    /// not a danger to data: the decoder refuses, it never reads
+    /// wrongly. Use [`Padding::Optional`] when both forms must be read.
+    ///
     /// # Examples
     ///
     /// ```
@@ -285,6 +319,12 @@ impl Base64 {
     ///
     /// // Encoding is as before.
     /// assert_eq!(lenient.encode("f")?, "Zg==");
+    ///
+    /// // A codec that refuses what it writes:
+    /// let odd = base64::STANDARD_NO_PAD.decode_padding(Padding::Required);
+    /// let text = odd.encode("f")?;
+    /// assert_eq!(text, "Zg");
+    /// assert!(odd.decode(&text).unwrap_err().has_code("xbase.base64.invalid_padding"));
     /// # Ok::<(), xbase::Error>(())
     /// ```
     #[must_use]
@@ -378,23 +418,17 @@ impl Base64 {
 
     /// True for a character the decoder steps over.
     fn skips(&self, c: u8) -> bool {
-        self.ignore_whitespace && is_space(c)
+        self.ignore_whitespace && is_whitespace(c)
     }
 
-    /// Finds the public facts about `text` and applies the length rule.
-    /// Only white space and the `=` characters at the end are looked at.
-    fn shape(&self, text: &[u8]) -> Result<Shape> {
+    /// Finds the public facts about `text`. Only white space and the
+    /// `=` characters at the end are looked at, and no rule is applied.
+    fn shape(&self, text: &[u8]) -> Shape {
         let chars = if self.ignore_whitespace {
-            text.iter().filter(|&&c| !is_space(c)).count()
+            text.iter().filter(|&&c| !is_whitespace(c)).count()
         } else {
             text.len()
         };
-        if chars % 4 == 1 {
-            return Err(Error::invalid_input(
-                codes::BASE64_INVALID_LENGTH,
-                "base64 text cannot be one character longer than a multiple of four",
-            ));
-        }
         let padding = text
             .iter()
             .rev()
@@ -402,11 +436,24 @@ impl Base64 {
             .take_while(|&&c| c == b'=')
             .count();
         let data_chars = chars.saturating_sub(padding);
-        Ok(Shape {
+        Shape {
+            chars,
             data_chars,
             padding,
             decoded_len: bytes_of_chars(data_chars),
-        })
+        }
+    }
+
+    /// The two rules that need only the public facts, in their order:
+    /// the length, then the padding. `None` when both hold.
+    fn shape_error(&self, shape: &Shape) -> Option<Error> {
+        if shape.chars % 4 == 1 {
+            return Some(Error::invalid_input(
+                codes::BASE64_INVALID_LENGTH,
+                "base64 text cannot be one character longer than a multiple of four",
+            ));
+        }
+        self.padding_error(shape)
     }
 
     /// The padding rule. `None` when the padding is right.
@@ -496,13 +543,13 @@ impl Base64 {
         Ok(())
     }
 
-    /// Decodes the data characters of `text` into `out`, which must be
-    /// exactly `shape.decoded_len` long, and applies the rules for
-    /// characters, padding and trailing bits, in that order. On an error
-    /// `out` holds partial data: the caller sets it to zero.
-    fn decode_exact(&self, text: &[u8], shape: &Shape, out: &mut [u8]) -> Result<()> {
+    /// Reads the data characters of `text`, however many there are, and
+    /// writes their bytes into `out` for as long as `out` has room. No
+    /// early exit, and no branch on a character. Returns two flags, each
+    /// zero when all is well: a character was outside the alphabet; the
+    /// unused bits of the last character were not zero.
+    fn decode_pass(&self, text: &[u8], shape: &Shape, out: &mut [u8]) -> (u8, u8) {
         let mut slots = out.iter_mut();
-        let mut fits = true;
         let mut bad = 0u8;
         // Up to four values of six bits each, the first one highest.
         let mut group = 0u32;
@@ -518,9 +565,9 @@ impl Base64 {
             in_group = in_group.wrapping_add(1);
             if in_group == 4 {
                 let [_, first, second, third] = group.to_be_bytes();
-                fits &= put(&mut slots, first);
-                fits &= put(&mut slots, second);
-                fits &= put(&mut slots, third);
+                put(&mut slots, first);
+                put(&mut slots, second);
+                put(&mut slots, third);
                 group = 0;
                 in_group = 0;
             }
@@ -533,21 +580,33 @@ impl Base64 {
             .to_be_bytes();
         let unused = match in_group {
             2 => {
-                fits &= put(&mut slots, first);
+                put(&mut slots, first);
                 second | third
             }
             3 => {
-                fits &= put(&mut slots, first);
-                fits &= put(&mut slots, second);
+                put(&mut slots, first);
+                put(&mut slots, second);
                 third
             }
-            // 0: nothing is left. 1: the padding rule refuses the text.
+            // 0: nothing is left. 1: such text has no bytes for its last
+            // character, and the length rule or the padding rule refuses
+            // it.
             _ => 0,
         };
+        (bad, unused)
+    }
+
+    /// The rules for text, in their order: characters, the length, the
+    /// padding, the unused bits. `out` gets the bytes for as long as it
+    /// has room; a buffer that is too small is the business of the
+    /// caller, after this. On an error `out` holds partial data: the
+    /// caller sets it to zero.
+    fn decode_text(&self, text: &[u8], shape: &Shape, out: &mut [u8]) -> Result<()> {
+        let (bad, unused) = self.decode_pass(text, shape, out);
         if bad != 0 {
             return Err(self.invalid_char(text, shape));
         }
-        if let Some(error) = self.padding_error(shape) {
+        if let Some(error) = self.shape_error(shape) {
             return Err(error);
         }
         if unused != 0 {
@@ -555,9 +614,6 @@ impl Base64 {
                 codes::BASE64_TRAILING_BITS,
                 "the unused bits of the last base64 character are not zero",
             ));
-        }
-        if !fits || slots.next().is_some() {
-            return Err(internal("base64: the decoded length was computed wrongly"));
         }
         Ok(())
     }
@@ -584,15 +640,15 @@ impl Base64 {
         let mut buf = vec_with_capacity(len)?;
         buf.resize(len, 0);
         self.encode_exact(data, &mut buf)?;
-        String::from_utf8(buf).map_err(|_| not_ascii())
+        String::from_utf8(buf).map_err(|_| internal(NOT_ASCII))
     }
 
     /// Encodes into `out` and returns the written part as text.
     ///
-    /// Nothing is allocated. A buffer that is too short is an error
+    /// Nothing is allocated. A buffer that is too small is an error
     /// (`xbase.encoding.buffer_too_small`, with the attributes `needed`
-    /// and `got`) and nothing is written. A longer buffer is fine: only
-    /// its first part is written.
+    /// and `got`) and nothing is written: the buffer stays as it was. A
+    /// larger buffer is fine: only its first part is written.
     ///
     /// # Examples
     ///
@@ -603,19 +659,16 @@ impl Base64 {
     /// let text = base64::STANDARD.encode_into(b"foob", &mut buf)?;
     /// assert_eq!(text, "Zm9vYg==");
     ///
-    /// let mut short = [0u8; 7];
-    /// let error = base64::STANDARD.encode_into(b"foob", &mut short).unwrap_err();
+    /// let mut small = [0x2Eu8; 7];
+    /// let error = base64::STANDARD.encode_into(b"foob", &mut small).unwrap_err();
     /// assert!(error.has_code("xbase.encoding.buffer_too_small"));
+    /// assert_eq!(small, [0x2E; 7]);
     /// # Ok::<(), xbase::Error>(())
     /// ```
     pub fn encode_into<'a>(&self, data: &[u8], out: &'a mut [u8]) -> Result<&'a str> {
-        let len = self.encoded_len(data.len())?;
-        let got = out.len();
-        let Some(dst) = out.get_mut(..len) else {
-            return Err(buffer_too_small(len, got));
-        };
-        self.encode_exact(data, dst)?;
-        std::str::from_utf8(dst).map_err(|_| not_ascii())
+        let room = encode_room(out, self.encoded_len(data.len())?)?;
+        self.encode_exact(data, room)?;
+        written_text(room, NOT_ASCII)
     }
 
     /// The length of the text for `data_len` bytes. An error
@@ -654,7 +707,9 @@ impl Base64 {
     ///
     /// The text is any bytes: a `&str`, a `String`, a `&[u8]`. Text that
     /// is not valid UTF-8 is a plain `xbase.base64.invalid_char`. The
-    /// order of the checks is in the [module documentation](self).
+    /// order of the checks is in the [module
+    /// documentation](self#order-of-checks-when-decoding): a bad
+    /// character is reported before a bad length.
     ///
     /// # Examples
     ///
@@ -676,26 +731,36 @@ impl Base64 {
     ///
     /// let error = base64::STANDARD.decode("Zm9vY").unwrap_err();
     /// assert!(error.has_code("xbase.base64.invalid_length"));
+    ///
+    /// // A bad character comes before the length rule.
+    /// let error = base64::STANDARD.decode("Zm9v\n").unwrap_err();
+    /// assert!(error.has_code("xbase.base64.invalid_char"));
+    /// assert_eq!(error.position(), Some(4));
     /// # Ok::<(), xbase::Error>(())
     /// ```
     pub fn decode(&self, text: impl AsRef<[u8]>) -> Result<Vec<u8>> {
         let text = text.as_ref();
-        let shape = self.shape(text)?;
-        let mut buf = vec_with_capacity(shape.decoded_len)?;
-        buf.resize(shape.decoded_len, 0);
-        if let Err(error) = self.decode_exact(text, &shape, &mut buf) {
-            buf.fill(0);
-            return Err(error);
-        }
-        Ok(buf)
+        let shape = self.shape(text);
+        // Text with a bad length or bad padding is refused whatever its
+        // characters are, so no memory is asked for it. It is still
+        // read, for the first rule of the order.
+        let size = match self.shape_error(&shape) {
+            None => shape.decoded_len,
+            Some(_) => 0,
+        };
+        decode_to_vec(size, |buf| self.decode_text(text, &shape, buf))
     }
 
     /// Decodes into `out` and returns the written part.
     ///
     /// Nothing is allocated. The buffer must hold the bytes of this
-    /// text; [`Base64::decoded_len_max`] is always enough. On any error,
-    /// a buffer that is too short too, the whole of `out` is set to
-    /// zero.
+    /// text; [`Base64::decoded_len_max`] is always enough. A larger
+    /// buffer is fine: only its first part is written. **On every error
+    /// the whole of `out` is set to zero**, also when the error is a
+    /// buffer that is too small (`xbase.encoding.buffer_too_small`, with
+    /// the attributes `needed` and `got`). That error is given only for
+    /// valid text; bad text is reported as bad text, whatever the size
+    /// of the buffer is.
     ///
     /// # Examples
     ///
@@ -708,26 +773,19 @@ impl Base64 {
     /// let mut buf = [0xAAu8; 6];
     /// assert!(base64::STANDARD.decode_into(b"Zm9vYh==", &mut buf).is_err());
     /// assert_eq!(buf, [0; 6]);
+    ///
+    /// let mut small = [0xAAu8; 3];
+    /// let error = base64::STANDARD.decode_into(b"Zm9vYg==", &mut small).unwrap_err();
+    /// assert!(error.has_code("xbase.encoding.buffer_too_small"));
+    /// assert_eq!(small, [0; 3]);
     /// # Ok::<(), xbase::Error>(())
     /// ```
     pub fn decode_into<'a>(&self, text: &[u8], out: &'a mut [u8]) -> Result<&'a [u8]> {
-        let got = out.len();
-        let result = self.shape(text).and_then(|shape| {
-            let len = shape.decoded_len;
-            match out.get_mut(..len) {
-                Some(dst) => self.decode_exact(text, &shape, dst).map(|()| len),
-                None => Err(buffer_too_small(len, got)),
-            }
-        });
-        match result {
-            Ok(len) => out
-                .get(..len)
-                .ok_or_else(|| internal("base64: the output buffer changed its length")),
-            Err(error) => {
-                out.fill(0);
-                Err(error)
-            }
-        }
+        let shape = self.shape(text);
+        let result = self
+            .decode_text(text, &shape, out)
+            .map(|()| shape.decoded_len);
+        finish_decode_into(out, result)
     }
 
     /// Enough room for the bytes of any valid text of `text_len`

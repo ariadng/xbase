@@ -12,22 +12,49 @@
 //!
 //! # Rules
 //!
-//! - [`encode`] writes lower case, [`encode_upper`] upper case.
-//! - No `0x` prefix, no separators, no white space.
-//! - Errors carry a code and, for a bad character, its byte position as
-//!   the attribute `position`. They never carry the character or any
-//!   other part of the input.
-//! - Order of checks when decoding: the length first
-//!   (`xbase.hex.odd_length`), then the room in the output buffer
-//!   (`xbase.encoding.buffer_too_small`), then the first bad character,
-//!   lowest position first (`xbase.hex.invalid_char`).
-//! - [`Hex::decode_into`] sets the whole output buffer to zero on any
-//!   error, so no half-decoded secret stays in it.
-//!   [`Hex::encode_into`] does not touch a buffer that is too short.
+//! - Decoding is canonical with [`LOWER`] and [`UPPER`]: a preset
+//!   accepts exactly the text its encoder writes. [`encode`] writes
+//!   lower case, [`encode_upper`] upper case.
+//! - No `0x` prefix, no separators, no white space, no padding.
+//! - Errors carry a code and, for a bad character, its byte position in
+//!   the text as given as the attribute `position`. They never carry
+//!   the character or any other part of the input.
+//! - [`Hex::decode_into`] sets the whole output buffer to zero on every
+//!   error, a buffer that is too small included, so no half-decoded
+//!   secret stays in it. [`Hex::encode_into`] writes nothing into a
+//!   buffer that is too small.
 //! - Lengths are computed with checked arithmetic
 //!   (`xbase.encoding.too_long`), and memory that is refused is an error
-//!   (`xbase.alloc.failed`), never a crash. Decoding allocates half the
-//!   size of the text, once.
+//!   (`xbase.alloc.failed`), never a crash. Decoding allocates once, and
+//!   never more than half the size of the text.
+//!
+//! # Order of checks when decoding
+//!
+//! The first rule that the text breaks gives the error.
+//!
+//! 1. The characters. The first character that is not a hex digit of
+//!    the codec, lowest position first, is `xbase.hex.invalid_char`.
+//!    White space is such a character. So `"abc\n"` is an
+//!    `invalid_char` at position 3, and `"00 00"`, five characters, is
+//!    an `invalid_char` at position 2, not an `odd_length`.
+//! 2. The length. An odd number of characters is
+//!    `xbase.hex.odd_length`.
+//! 3. The padding: hex has none.
+//! 4. The unused bits of the last character: hex has none.
+//! 5. For [`Hex::decode_into`] only, and only for text that passed
+//!    every rule above: the room in the output buffer,
+//!    `xbase.encoding.buffer_too_small`. Bad text is always reported as
+//!    bad text, whatever the size of the buffer is.
+//!
+//! # Errors
+//!
+//! | Code | When |
+//! |---|---|
+//! | `xbase.hex.invalid_char` | A character that is not a hex digit of the codec. Attribute `position`: the byte position in the text as given. |
+//! | `xbase.hex.odd_length` | The text has an odd number of characters. |
+//! | `xbase.encoding.buffer_too_small` | An output buffer is too small. Attributes `needed` and `got`. |
+//! | `xbase.encoding.too_long` | The length of the text does not fit in `usize`. |
+//! | `xbase.alloc.failed` | Memory was refused. |
 //!
 //! # Constant time
 //!
@@ -37,8 +64,8 @@
 //! data. The decoder does not stop at the first bad character: it folds
 //! a "bad" flag over the whole text and looks at it once at the end.
 //! Only then, on the failure path, a second plain pass finds the
-//! position for the error. The length of the text, and whether it was
-//! valid at all, are public and may change the timing.
+//! position for the error. What is public and may change the timing:
+//! lengths, and whether the input was valid at all.
 //!
 //! Written so that, for input of a given length, the same instructions
 //! run whatever the bytes are. Checked for correctness against a plain
@@ -69,9 +96,12 @@
 use std::fmt;
 use std::fmt::Write as _;
 
-use crate::error::{Error, ErrorKind, Result, codes};
+use crate::error::{Error, Result, codes};
 use crate::util::alloc::vec_with_capacity;
 use crate::util::alphabet::mask_in_range;
+use crate::util::codec::{
+    decode_to_vec, encode_room, finish_decode_into, mask_of, too_long, written_text,
+};
 use crate::util::internal;
 
 /// The settings of a hex codec. Use one of the presets [`LOWER`],
@@ -175,30 +205,6 @@ fn digits_of(byte: u8, letter_step: u8) -> (u8, u8) {
     )
 }
 
-/// `0xFF` for `true`, `0x00` for `false`. Used on settings, not on data.
-fn mask_of(flag: bool) -> u8 {
-    if flag { 0xFF } else { 0x00 }
-}
-
-/// The error for a failed length computation.
-fn too_long() -> Error {
-    Error::new(
-        ErrorKind::LimitExceeded,
-        codes::ENCODING_TOO_LONG,
-        "the encoded length does not fit the address space",
-    )
-}
-
-/// The error for an output buffer that is too short.
-fn buffer_too_small(needed: usize, got: usize) -> Error {
-    Error::invalid_argument(
-        codes::ENCODING_BUFFER_TOO_SMALL,
-        "the output buffer is too short",
-    )
-    .with_attr("needed", needed)
-    .with_attr("got", got)
-}
-
 /// The error for hex text with an odd number of characters.
 fn odd_length() -> Error {
     Error::invalid_input(
@@ -207,11 +213,8 @@ fn odd_length() -> Error {
     )
 }
 
-/// The error for a state the encoder cannot reach. The bytes are dropped
-/// with the cause, so the error carries no data.
-fn not_ascii() -> Error {
-    internal("hex: the encoder wrote a byte that is not ASCII")
-}
+/// The message of the error for a state the encoder cannot reach.
+const NOT_ASCII: &str = "hex: the encoder wrote a byte that is not ASCII";
 
 impl Hex {
     /// The step for the letters this codec writes.
@@ -269,11 +272,13 @@ impl Hex {
         }
     }
 
-    /// Decodes `text`, of even length, into `out`, which must be exactly
-    /// half as long. On an error `out` holds partial data: the caller
-    /// sets it to zero.
-    fn decode_exact(&self, text: &[u8], out: &mut [u8]) -> Result<()> {
+    /// Reads every character of `text`, of any length, and writes the
+    /// bytes of its pairs into `out` for as long as `out` has room. No
+    /// early exit, and no branch on a character. Gives `0x00` when every
+    /// character is a digit of this codec.
+    fn decode_pass(&self, text: &[u8], out: &mut [u8]) -> u8 {
         let mut bad = 0u8;
+        let written = out.len().min(text.len() / 2);
         for (pair, slot) in text.chunks_exact(2).zip(out.iter_mut()) {
             if let [high, low] = pair {
                 let (high, bad_high) = self.value_of(*high);
@@ -282,8 +287,26 @@ impl Hex {
                 *slot = high.wrapping_shl(4) | low;
             }
         }
-        if bad != 0 {
+        // What the loop above did not reach: the pairs that have no room
+        // in `out`, and the last character of text of odd length. These
+        // are only looked at.
+        let rest = text.get(written.saturating_mul(2)..).unwrap_or(&[]);
+        for &c in rest {
+            bad |= self.value_of(c).1;
+        }
+        bad
+    }
+
+    /// The rules for text, in their order: characters, then the length.
+    /// `out` gets the bytes for as long as it has room; a buffer that is
+    /// too small is the business of the caller, after this. On an error
+    /// `out` holds partial data: the caller sets it to zero.
+    fn decode_text(&self, text: &[u8], out: &mut [u8]) -> Result<()> {
+        if self.decode_pass(text, out) != 0 {
             return Err(self.invalid_char(text));
+        }
+        if text.len() % 2 != 0 {
+            return Err(odd_length());
         }
         Ok(())
     }
@@ -309,15 +332,15 @@ impl Hex {
         let mut buf = vec_with_capacity(len)?;
         buf.resize(len, 0);
         self.encode_exact(data, &mut buf);
-        String::from_utf8(buf).map_err(|_| not_ascii())
+        String::from_utf8(buf).map_err(|_| internal(NOT_ASCII))
     }
 
     /// Encodes into `out` and returns the written part as text.
     ///
-    /// Nothing is allocated. A buffer that is too short is an error
+    /// Nothing is allocated. A buffer that is too small is an error
     /// (`xbase.encoding.buffer_too_small`, with the attributes `needed`
-    /// and `got`) and nothing is written. A longer buffer is fine: only
-    /// its first part is written.
+    /// and `got`) and nothing is written: the buffer stays as it was. A
+    /// larger buffer is fine: only its first part is written.
     ///
     /// # Examples
     ///
@@ -328,25 +351,25 @@ impl Hex {
     /// let text = hex::LOWER.encode_into(&[0xbe, 0xef], &mut buf)?;
     /// assert_eq!(text, "beef");
     ///
-    /// let mut short = [0u8; 3];
-    /// let error = hex::LOWER.encode_into(&[0xbe, 0xef], &mut short).unwrap_err();
+    /// let mut small = [0x2Eu8; 3];
+    /// let error = hex::LOWER.encode_into(&[0xbe, 0xef], &mut small).unwrap_err();
     /// assert!(error.has_code("xbase.encoding.buffer_too_small"));
+    /// assert_eq!(small, [0x2E; 3]);
     /// # Ok::<(), xbase::Error>(())
     /// ```
     pub fn encode_into<'a>(&self, data: &[u8], out: &'a mut [u8]) -> Result<&'a str> {
-        let len = encoded_len(data.len())?;
-        let got = out.len();
-        let Some(dst) = out.get_mut(..len) else {
-            return Err(buffer_too_small(len, got));
-        };
-        self.encode_exact(data, dst);
-        std::str::from_utf8(dst).map_err(|_| not_ascii())
+        let room = encode_room(out, encoded_len(data.len())?)?;
+        self.encode_exact(data, room);
+        written_text(room, NOT_ASCII)
     }
 
     /// Decodes hex text into bytes.
     ///
     /// The text is any bytes: a `&str`, a `String`, a `&[u8]`. Text that
-    /// is not valid UTF-8 is a plain `xbase.hex.invalid_char`.
+    /// is not valid UTF-8 is a plain `xbase.hex.invalid_char`. The order
+    /// of the checks is in the [module
+    /// documentation](self#order-of-checks-when-decoding): a bad
+    /// character is reported before an odd length.
     ///
     /// # Examples
     ///
@@ -355,30 +378,40 @@ impl Hex {
     ///
     /// assert_eq!(hex::UPPER.decode("666F6F")?, b"foo");
     ///
-    /// let error = hex::UPPER.decode("abc").unwrap_err();
+    /// let error = hex::UPPER.decode("ABC").unwrap_err();
     /// assert!(error.has_code("xbase.hex.odd_length"));
     ///
     /// let error = hex::UPPER.decode("666f").unwrap_err();
+    /// assert!(error.has_code("xbase.hex.invalid_char"));
+    /// assert_eq!(error.position(), Some(3));
+    ///
+    /// // A bad character comes before the length rule.
+    /// let error = hex::UPPER.decode("ABC\n").unwrap_err();
     /// assert!(error.has_code("xbase.hex.invalid_char"));
     /// assert_eq!(error.position(), Some(3));
     /// # Ok::<(), xbase::Error>(())
     /// ```
     pub fn decode(&self, text: impl AsRef<[u8]>) -> Result<Vec<u8>> {
         let text = text.as_ref();
-        let len = decoded_len(text.len())?;
-        let mut buf = vec_with_capacity(len)?;
-        buf.resize(len, 0);
-        if let Err(error) = self.decode_exact(text, &mut buf) {
-            buf.fill(0);
-            return Err(error);
-        }
-        Ok(buf)
+        // Text of odd length is refused whatever its characters are, so
+        // no memory is asked for it. It is still read, for the first
+        // rule of the order.
+        let size = if text.len() % 2 == 0 {
+            text.len() / 2
+        } else {
+            0
+        };
+        decode_to_vec(size, |buf| self.decode_text(text, buf))
     }
 
     /// Decodes into `out` and returns the written part.
     ///
-    /// Nothing is allocated. On any error, a buffer that is too short
-    /// too, the whole of `out` is set to zero.
+    /// Nothing is allocated. A larger buffer is fine: only its first
+    /// part is written. **On every error the whole of `out` is set to
+    /// zero**, also when the error is a buffer that is too small
+    /// (`xbase.encoding.buffer_too_small`, with the attributes `needed`
+    /// and `got`). That error is given only for valid text; bad text is
+    /// reported as bad text, whatever the size of the buffer is.
     ///
     /// # Examples
     ///
@@ -391,23 +424,16 @@ impl Hex {
     /// let mut buf = [0xAAu8; 4];
     /// assert!(hex::ANY_CASE.decode_into(b"beefxx", &mut buf).is_err());
     /// assert_eq!(buf, [0, 0, 0, 0]);
+    ///
+    /// let mut small = [0xAAu8; 1];
+    /// let error = hex::ANY_CASE.decode_into(b"beef", &mut small).unwrap_err();
+    /// assert!(error.has_code("xbase.encoding.buffer_too_small"));
+    /// assert_eq!(small, [0]);
     /// # Ok::<(), xbase::Error>(())
     /// ```
     pub fn decode_into<'a>(&self, text: &[u8], out: &'a mut [u8]) -> Result<&'a [u8]> {
-        let got = out.len();
-        let result = decoded_len(text.len()).and_then(|len| match out.get_mut(..len) {
-            Some(dst) => self.decode_exact(text, dst).map(|()| len),
-            None => Err(buffer_too_small(len, got)),
-        });
-        match result {
-            Ok(len) => out
-                .get(..len)
-                .ok_or_else(|| internal("hex: the output buffer changed its length")),
-            Err(error) => {
-                out.fill(0);
-                Err(error)
-            }
-        }
+        let result = self.decode_text(text, out).map(|()| text.len() / 2);
+        finish_decode_into(out, result)
     }
 }
 
@@ -496,6 +522,9 @@ pub fn decoded_len(text_len: usize) -> Result<usize> {
 /// A value that prints bytes as lower-case hex, with no allocation and
 /// no `Result`. Width and fill in the format string are ignored.
 ///
+/// Its `Debug` form (`{:?}`) does not print the bytes in any form, only
+/// how many there are: see [`Display`].
+///
 /// # Examples
 ///
 /// ```
@@ -511,6 +540,11 @@ pub fn display(data: &[u8]) -> Display<'_> {
 
 /// Prints bytes as lower-case hex. Made by [`display`].
 ///
+/// Only `{}` prints the bytes. `Debug` (`{:?}` and `{:#?}`) prints the
+/// number of bytes and nothing of the data, so that a struct
+/// that holds one of these and derives `Debug`, or a `{:?}` typed by
+/// mistake, does not print the bytes in a second form.
+///
 /// # Examples
 ///
 /// ```
@@ -518,8 +552,9 @@ pub fn display(data: &[u8]) -> Display<'_> {
 ///
 /// let shown: hex::Display<'_> = hex::display(&[0xca, 0xfe]);
 /// assert_eq!(format!("{shown}"), "cafe");
+/// assert_eq!(format!("{shown:?}"), "Display { len: 2 }");
 /// ```
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Display<'a> {
     data: &'a [u8],
 }
@@ -532,5 +567,13 @@ impl fmt::Display for Display<'_> {
             f.write_char(char::from(low))?;
         }
         Ok(())
+    }
+}
+
+impl fmt::Debug for Display<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Display")
+            .field("len", &self.data.len())
+            .finish()
     }
 }
