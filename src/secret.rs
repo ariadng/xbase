@@ -200,6 +200,7 @@ impl Wipe for u128 {
 /// let secret = xbase::Secret::new(String::from("hunter2"));
 /// let same = secret == secret;
 /// ```
+// S14: the two `compile_fail` examples above.
 pub struct Secret<T: Wipe>(T);
 
 impl<T: Wipe> Secret<T> {

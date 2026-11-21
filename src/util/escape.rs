@@ -272,7 +272,8 @@ mod tests {
 
     #[test]
     fn the_named_characters_are_unsafe() {
-        // G9 (the characters; the log sinks test them in whole lines)
+        // The characters of catalogue item G9. The log sinks test them in
+        // whole lines; this test only pins the set.
         for c in [
             '\r',
             '\n',

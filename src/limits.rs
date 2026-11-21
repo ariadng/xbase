@@ -52,3 +52,29 @@ pub(crate) const RANDOM_MAX_REFILLS: usize = 64;
 
 /// Size of the stack buffer that holds random bytes for one call.
 pub(crate) const RANDOM_DRAW_BUFFER_BYTES: usize = 256;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_caps_are_the_ones_of_the_plan() {
+        // PLAN.md section 5.4. A cap is a promise in the documents; change
+        // both or neither.
+        assert_eq!(MAX_CONTEXT_FRAMES, 32);
+        assert_eq!(MAX_ATTRS, 16);
+        assert_eq!(MAX_CAUSE_CHAIN, 32);
+        assert_eq!(ECHO_MAX_CHARS, 120);
+        assert_eq!(MAX_CODE_BYTES, 64);
+        assert_eq!(LOG_MAX_MESSAGE_BYTES, 8_192);
+        assert_eq!(LOG_DEFAULT_VALUE_BYTES, 2_048);
+        assert_eq!(LOG_MAX_VALUE_BYTES, 65_536);
+        assert_eq!(LOG_MAX_FIELDS, 64);
+        assert_eq!(LOG_MAX_LINE_BYTES, 65_536);
+        assert_eq!(LOG_MAX_KEY_BYTES, 64);
+        assert_eq!(MEMORY_SINK_MAX_LINES, 10_000);
+        assert_eq!(RANDOM_MAX_INTERRUPTS, 1_024);
+        assert_eq!(RANDOM_MAX_REFILLS, 64);
+        assert_eq!(RANDOM_DRAW_BUFFER_BYTES, 256);
+    }
+}
