@@ -62,27 +62,120 @@ impl<'a> Record<'a> {
     }
 
     /// The level of the record.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Field, Level, Logger, Record, Sink, Value};
+    ///
+    /// struct Check;
+    /// impl Sink for Check {
+    ///     fn write(&self, record: &Record<'_>) -> xbase::Result<()> {
+    ///         assert_eq!(record.level(), Level::Warn);
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let fields = [Field::new("tries", Value::U64(3))];
+    /// Logger::new(Check).log(Level::Warn, "audit", &"login failed", &fields);
+    /// assert_eq!(xbase::log::stats().sink_panics, 0);
+    /// ```
     pub fn level(&self) -> Level {
         self.level
     }
 
     /// The target: which part of the program logged. The macros use the
     /// module path unless told otherwise.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Field, Level, Logger, Record, Sink, Value};
+    ///
+    /// struct Check;
+    /// impl Sink for Check {
+    ///     fn write(&self, record: &Record<'_>) -> xbase::Result<()> {
+    ///         assert_eq!(record.target(), "audit");
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let fields = [Field::new("tries", Value::U64(3))];
+    /// Logger::new(Check).log(Level::Warn, "audit", &"login failed", &fields);
+    /// assert_eq!(xbase::log::stats().sink_panics, 0);
+    /// ```
     pub fn target(&self) -> &str {
         self.target
     }
 
     /// The message. It is formatted when it is written, not before.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Field, Level, Logger, Record, Sink, Value};
+    ///
+    /// struct Check;
+    /// impl Sink for Check {
+    ///     fn write(&self, record: &Record<'_>) -> xbase::Result<()> {
+    ///         assert_eq!(record.message().to_string(), "login failed");
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let fields = [Field::new("tries", Value::U64(3))];
+    /// Logger::new(Check).log(Level::Warn, "audit", &"login failed", &fields);
+    /// assert_eq!(xbase::log::stats().sink_panics, 0);
+    /// ```
     pub fn message(&self) -> &dyn fmt::Display {
         self.message
     }
 
     /// The fields, in the order they were given.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Field, Level, Logger, Record, Sink, Value};
+    ///
+    /// struct Check;
+    /// impl Sink for Check {
+    ///     fn write(&self, record: &Record<'_>) -> xbase::Result<()> {
+    ///         assert_eq!(record.fields().len(), 1);
+    ///         assert_eq!(record.fields()[0].key(), "tries");
+    ///         assert!(matches!(record.fields()[0].value(), Value::U64(3)));
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let fields = [Field::new("tries", Value::U64(3))];
+    /// Logger::new(Check).log(Level::Warn, "audit", &"login failed", &fields);
+    /// assert_eq!(xbase::log::stats().sink_panics, 0);
+    /// ```
     pub fn fields(&self) -> &[Field<'a>] {
         self.fields
     }
 
-    /// When the record was made.
+    /// When the record was made: the clock of the system, read once per
+    /// record. A sink that was given a clock of its own prints that one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Field, Level, Logger, Record, Sink, Value};
+    ///
+    /// struct Check;
+    /// impl Sink for Check {
+    ///     fn write(&self, record: &Record<'_>) -> xbase::Result<()> {
+    ///         assert!(record.time() > std::time::UNIX_EPOCH);
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let fields = [Field::new("tries", Value::U64(3))];
+    /// Logger::new(Check).log(Level::Warn, "audit", &"login failed", &fields);
+    /// assert_eq!(xbase::log::stats().sink_panics, 0);
+    /// ```
     pub fn time(&self) -> SystemTime {
         self.time
     }

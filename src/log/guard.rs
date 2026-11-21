@@ -33,7 +33,8 @@ pub(crate) enum Outcome {
 /// Runs `work` once, unless this thread is already inside `run`.
 ///
 /// No lock is held here, so `work` may do anything, also replace the
-/// logger.
+/// logger. When `work` is not run it is dropped, and so is everything
+/// it holds. The flag is cleared on every way out.
 pub(crate) fn run(work: impl FnOnce() -> crate::Result<()>) -> Outcome {
     // `replace` gives the old value: `true` means we are already inside.
     let entered = BUSY.try_with(|busy| !busy.replace(true)).unwrap_or(false);
@@ -41,17 +42,23 @@ pub(crate) fn run(work: impl FnOnce() -> crate::Result<()>) -> Outcome {
         return Outcome::Reentrant;
     }
     let result = catch_unwind(AssertUnwindSafe(work));
-    let _ = BUSY.try_with(|busy| busy.set(false));
-    match result {
+    let outcome = match result {
         Ok(Ok(())) => Outcome::Done,
         Ok(Err(_)) => Outcome::WriteError,
         Err(payload) => {
             // Dropping a payload runs foreign code, which could panic
-            // again. It is leaked instead.
-            std::mem::forget(payload);
+            // again. That second payload is leaked: dropping it could
+            // go on for ever.
+            if let Err(second) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+                std::mem::forget(second);
+            }
             Outcome::SinkPanic
         }
-    }
+    };
+    // Cleared last, so that a payload that logs when dropped is held
+    // back like any other call from inside.
+    let _ = BUSY.try_with(|busy| busy.set(false));
+    outcome
 }
 
 #[cfg(test)]
