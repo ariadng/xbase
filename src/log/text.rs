@@ -3,42 +3,211 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! The sink that writes text lines to any writer.
-//!
-//! Not implemented yet: `write` is a stub (package G2). The option
-//! methods are final.
-#![allow(dead_code, unused_imports, unused_variables)] // SKELETON: remove when the file is written
 
 use std::io::Write;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use super::line::{LineFormat, LineOptions};
+use super::line::{LineFormat, LineOptions, SharedWriter, flush_writer, write_record};
 use super::logger::Sink;
 use super::record::Record;
 use crate::error::Result;
-use crate::util::stub;
 
 /// A sink that writes one text line per record to a writer.
 ///
-/// It does not buffer: each record is one `write_all`, so nothing is
-/// lost when the program ends.
+/// # The line
+///
+/// ```text
+/// 2026-11-21T15:36:02.123Z WARN  audit "login failed" user=alice tries=3 note="two words"
+/// ```
+///
+/// The time (UTC, milliseconds, always 24 characters), the level in a
+/// column of five, the target, the message, then the fields.
+///
+/// - The message is always inside double quotes, so a message such as
+///   `done user=admin` cannot pass for a field.
+/// - A text value, and the target, stands bare only when it is not empty
+///   and made of `A-Z a-z 0-9 _ . : / @ + -`. Anything else is quoted.
+/// - Inside quotes, `\n`, `\r`, `\t`, `\\` and `\"` are written for the
+///   line feed, the carriage return, the tab, the backslash and the
+///   quote. Every other control character, every character that changes
+///   the direction of text and every invisible character is written as
+///   `\u{hex}`. So one record is one line, and nothing in the data can
+///   drive a terminal.
+/// - Numbers and booleans are bare, `None` is `null`, bytes are
+///   lower-case hex, a float is in the shortest form that reads back the
+///   same (`NaN`, `inf` and `-inf` as those words).
+/// - An error is its message and the messages of its causes (32 at
+///   most), joined by `": "`.
+/// - In a key, every byte outside `A-Z a-z 0-9 _ . -` becomes `_`, so
+///   `user id` is `user_id` and `é` (two bytes) is `__`.
+///
+/// # Keys
+///
+/// A key is cut at 64 bytes and an empty key is `_`. A field cannot
+/// take the place of a part of the line itself: a key equal to `ts`,
+/// `level`, `target`, `msg` or `fields_dropped`, or to the key of an
+/// earlier field of the same record, gets `_2`, `_3`, ... until it is
+/// free.
+///
+/// # What is hidden
+///
+/// - A [`Secret`](crate::Secret) and a [`redacted`](super::redacted)
+///   value are always written as `[redacted]`. No option changes that.
+/// - A field is also written as `[redacted]`, whatever its value, when
+///   its key, in lower case and with `-`, `.` and the space read as
+///   `_`, **contains** one of: `password`, `passwd`, `secret`, `token`,
+///   `authorization`, `api_key`, `apikey`, `cookie`, `credential`,
+///   `private_key`, `session`. This hides too much now and then
+///   (`token_count`); that is the safe side. See
+///   [`redact_keys`](TextSink::redact_keys) and
+///   [`default_redaction`](TextSink::default_redaction).
+/// - **The message is not looked at.** A password inside the message
+///   text is written. Put data into fields, not into the message.
+///
+/// # Size limits
+///
+/// Sizes are counted in bytes, before escaping. A text that is too long
+/// is cut on a character border and `…[cut]` is put after it.
+///
+/// | What | Limit |
+/// |---|---|
+/// | message | 8 192 bytes |
+/// | target | 2 048 bytes |
+/// | key | 64 bytes (cut without a mark) |
+/// | value | 2 048 bytes; see [`max_value_bytes`](TextSink::max_value_bytes) |
+/// | fields | 64 |
+/// | line | 65 536 bytes, the line break counted |
+///
+/// The value limit holds for text, bytes (counted as hex digits),
+/// `Display` and `Debug` values and errors (the message and all causes
+/// together). Numbers, booleans, `null` and `[redacted]` are never cut.
+/// A `Display` value is stopped at the limit: what it writes after that
+/// is not kept anywhere, so it cannot use up memory. A `Display` value
+/// that fails has `[format error]` after what it wrote.
+///
+/// The time, level, target and message always fit in a line. Fields are
+/// added one by one; the first field that would make the line too long
+/// is left out whole, with every field after it. When fields were left
+/// out, for this reason or because there were more than 64, the line
+/// ends with `fields_dropped` and their number. The last 64 bytes of a
+/// line are kept free for that, so fields fill a line up to 65 472
+/// bytes. A line is never cut in the middle of a field.
+///
+/// # Writing
+///
+/// The sink does not buffer. Each record is built in memory of its own
+/// and handed to the writer in one `write_all` while a lock is held, so
+/// lines of different threads never mix and nothing is lost when the
+/// program ends. A writer that fails, or memory that is refused, drops
+/// the record and is counted in [`stats`](super::stats). On a pipe,
+/// lines longer than the system's `PIPE_BUF` (4 096 bytes on Linux) can
+/// still mix with the output of *another program* that writes to the
+/// same pipe.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::{Duration, SystemTime, UNIX_EPOCH};
+/// use xbase::log::{Field, Level, Logger, TextSink, ToValue};
+/// # use std::sync::{Arc, Mutex};
+/// # #[derive(Clone, Default)]
+/// # struct Shared(Arc<Mutex<Vec<u8>>>);
+/// # impl std::io::Write for Shared {
+/// #     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+/// #         self.0.lock().unwrap().extend_from_slice(bytes);
+/// #         Ok(bytes.len())
+/// #     }
+/// #     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+/// # }
+/// # impl Shared {
+/// #     fn text(&self) -> String { String::from_utf8(self.0.lock().unwrap().clone()).unwrap() }
+/// # }
+///
+/// fn fixed() -> SystemTime {
+///     UNIX_EPOCH + Duration::from_millis(1_795_275_362_123)
+/// }
+///
+/// let out = Shared::default(); // any `Write + Send` will do
+/// let logger = Logger::new(TextSink::new(out.clone()).clock(fixed));
+/// logger.log(
+///     Level::Warn,
+///     "audit",
+///     &"login failed",
+///     &[
+///         Field::new("user", "alice".to_value()),
+///         Field::new("tries", 3.to_value()),
+///         Field::new("note", "two words".to_value()),
+///     ],
+/// );
+/// assert_eq!(
+///     out.text(),
+///     "2026-11-21T15:36:02.123Z WARN  audit \"login failed\" user=alice tries=3 note=\"two words\"\n"
+/// );
+/// ```
 pub struct TextSink {
-    writer: Mutex<Box<dyn Write + Send>>,
+    writer: SharedWriter,
     options: LineOptions,
 }
 
 impl TextSink {
     /// Writes to the standard error stream.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Level, LevelFilter, Logger, TextSink};
+    ///
+    /// let logger = Logger::new(TextSink::stderr()).with_level(LevelFilter::Warn);
+    /// logger.log(Level::Info, "app", &"below the level: not written", &[]);
+    /// ```
     pub fn stderr() -> Self {
         Self::new(std::io::stderr())
     }
 
     /// Writes to the standard output stream.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Level, LevelFilter, Logger, TextSink};
+    ///
+    /// let logger = Logger::new(TextSink::stdout()).with_level(LevelFilter::Warn);
+    /// logger.log(Level::Info, "app", &"below the level: not written", &[]);
+    /// ```
     pub fn stdout() -> Self {
         Self::new(std::io::stdout())
     }
 
     /// Writes to any writer: a file, a pipe, a buffer.
+    ///
+    /// The sink does not buffer, and each line is one `write_all`. If
+    /// the writer buffers (a `BufWriter`), call
+    /// [`Logger::flush`](super::Logger::flush) before the program ends.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Field, Level, Logger, TextSink, ToValue};
+    /// # use std::sync::{Arc, Mutex};
+    /// # #[derive(Clone, Default)]
+    /// # struct Shared(Arc<Mutex<Vec<u8>>>);
+    /// # impl std::io::Write for Shared {
+    /// #     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    /// #         self.0.lock().unwrap().extend_from_slice(bytes);
+    /// #         Ok(bytes.len())
+    /// #     }
+    /// #     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    /// # }
+    /// # impl Shared {
+    /// #     fn text(&self) -> String { String::from_utf8(self.0.lock().unwrap().clone()).unwrap() }
+    /// # }
+    ///
+    /// let out = Shared::default();
+    /// let logger = Logger::new(TextSink::new(out.clone()).timestamps(false));
+    /// logger.log(Level::Info, "app", &"listening", &[Field::new("port", 8080.to_value())]);
+    /// assert_eq!(out.text(), "INFO  app \"listening\" port=8080\n");
+    /// ```
     pub fn new(writer: impl Write + Send + 'static) -> Self {
         TextSink {
             writer: Mutex::new(Box::new(writer)),
@@ -47,6 +216,30 @@ impl TextSink {
     }
 
     /// Whether each line carries the time. Default `true`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Level, Logger, TextSink};
+    /// # use std::sync::{Arc, Mutex};
+    /// # #[derive(Clone, Default)]
+    /// # struct Shared(Arc<Mutex<Vec<u8>>>);
+    /// # impl std::io::Write for Shared {
+    /// #     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    /// #         self.0.lock().unwrap().extend_from_slice(bytes);
+    /// #         Ok(bytes.len())
+    /// #     }
+    /// #     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    /// # }
+    /// # impl Shared {
+    /// #     fn text(&self) -> String { String::from_utf8(self.0.lock().unwrap().clone()).unwrap() }
+    /// # }
+    ///
+    /// let out = Shared::default();
+    /// let logger = Logger::new(TextSink::new(out.clone()).timestamps(false));
+    /// logger.log(Level::Info, "app", &"started", &[]);
+    /// assert_eq!(out.text(), "INFO  app \"started\"\n");
+    /// ```
     #[must_use]
     pub fn timestamps(mut self, yes: bool) -> Self {
         self.options.timestamps = yes;
@@ -56,6 +249,40 @@ impl TextSink {
     /// Sets the clock that gives the time of each line, so that tests
     /// get fixed times. Without it, a line shows the time its record was
     /// made.
+    ///
+    /// The time is written in UTC with milliseconds, always 24
+    /// characters. A time before the year 0 is written as
+    /// `0000-01-01T00:00:00.000Z` and one after the year 9999 as
+    /// `9999-12-31T23:59:59.999Z`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    /// use xbase::log::{Level, Logger, TextSink};
+    /// # use std::sync::{Arc, Mutex};
+    /// # #[derive(Clone, Default)]
+    /// # struct Shared(Arc<Mutex<Vec<u8>>>);
+    /// # impl std::io::Write for Shared {
+    /// #     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    /// #         self.0.lock().unwrap().extend_from_slice(bytes);
+    /// #         Ok(bytes.len())
+    /// #     }
+    /// #     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    /// # }
+    /// # impl Shared {
+    /// #     fn text(&self) -> String { String::from_utf8(self.0.lock().unwrap().clone()).unwrap() }
+    /// # }
+    ///
+    /// fn fixed() -> SystemTime {
+    ///     UNIX_EPOCH + Duration::from_millis(1_795_275_362_123)
+    /// }
+    ///
+    /// let out = Shared::default();
+    /// let logger = Logger::new(TextSink::new(out.clone()).clock(fixed));
+    /// logger.log(Level::Info, "app", &"started", &[]);
+    /// assert_eq!(out.text(), "2026-11-21T15:36:02.123Z INFO  app \"started\"\n");
+    /// ```
     #[must_use]
     pub fn clock(mut self, now: fn() -> SystemTime) -> Self {
         self.options.clock = Some(now);
@@ -63,23 +290,139 @@ impl TextSink {
     }
 
     /// Adds words to the redaction list: a field whose key contains one
-    /// of them, in any case, is written as `[redacted]`.
+    /// of them is written as `[redacted]`.
+    ///
+    /// Keys and words are compared in lower case, with `-`, `.` and the
+    /// space read as `_`. The built-in list stays on. An empty word
+    /// hides nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Field, Level, Logger, TextSink, ToValue};
+    /// # use std::sync::{Arc, Mutex};
+    /// # #[derive(Clone, Default)]
+    /// # struct Shared(Arc<Mutex<Vec<u8>>>);
+    /// # impl std::io::Write for Shared {
+    /// #     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    /// #         self.0.lock().unwrap().extend_from_slice(bytes);
+    /// #         Ok(bytes.len())
+    /// #     }
+    /// #     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    /// # }
+    /// # impl Shared {
+    /// #     fn text(&self) -> String { String::from_utf8(self.0.lock().unwrap().clone()).unwrap() }
+    /// # }
+    ///
+    /// let out = Shared::default();
+    /// let sink = TextSink::new(out.clone()).timestamps(false).redact_keys(&["card"]);
+    /// let logger = Logger::new(sink);
+    /// logger.log(
+    ///     Level::Info,
+    ///     "app",
+    ///     &"paid",
+    ///     &[
+    ///         Field::new("card_number", "4111111111111111".to_value()),
+    ///         Field::new("amount", 12.to_value()),
+    ///     ],
+    /// );
+    /// assert_eq!(out.text(), "INFO  app \"paid\" card_number=[redacted] amount=12\n");
+    /// ```
     #[must_use]
     pub fn redact_keys(mut self, keys: &[&str]) -> Self {
         self.options.add_redacted_words(keys);
         self
     }
 
-    /// Whether the built-in redaction list is used. Default `true`. A
-    /// `Secret` is redacted either way.
+    /// Whether the built-in redaction list is used. Default `true`.
+    ///
+    /// With `false`, only words added with
+    /// [`redact_keys`](TextSink::redact_keys) hide a field by its key. A
+    /// [`Secret`](crate::Secret) is redacted either way.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::Secret;
+    /// use xbase::log::{Field, Level, Logger, TextSink, ToValue};
+    /// # use std::sync::{Arc, Mutex};
+    /// # #[derive(Clone, Default)]
+    /// # struct Shared(Arc<Mutex<Vec<u8>>>);
+    /// # impl std::io::Write for Shared {
+    /// #     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    /// #         self.0.lock().unwrap().extend_from_slice(bytes);
+    /// #         Ok(bytes.len())
+    /// #     }
+    /// #     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    /// # }
+    /// # impl Shared {
+    /// #     fn text(&self) -> String { String::from_utf8(self.0.lock().unwrap().clone()).unwrap() }
+    /// # }
+    ///
+    /// let out = Shared::default();
+    /// let sink = TextSink::new(out.clone()).timestamps(false).default_redaction(false);
+    /// let logger = Logger::new(sink);
+    /// let key = Secret::new(String::from("hunter2"));
+    /// logger.log(
+    ///     Level::Info,
+    ///     "app",
+    ///     &"counted",
+    ///     &[
+    ///         Field::new("token_count", 3.to_value()),
+    ///         Field::new("key", key.to_value()),
+    ///     ],
+    /// );
+    /// assert_eq!(out.text(), "INFO  app \"counted\" token_count=3 key=[redacted]\n");
+    /// ```
     #[must_use]
     pub fn default_redaction(mut self, yes: bool) -> Self {
         self.options.redact.use_defaults = yes;
         self
     }
 
-    /// The longest value in bytes before it is cut. Default 2 048, at
-    /// most 65 536.
+    /// The longest value in bytes before it is cut. Default 2 048.
+    ///
+    /// A number above 65 536 is taken as 65 536. There is no lower
+    /// limit: with 0, every value that is not empty is only the cut
+    /// mark. Numbers, booleans and `null` are never cut.
+    ///
+    /// A line is at most 65 536 bytes. A value that does not fit into
+    /// what is left of its line is left out whole and counted in
+    /// `fields_dropped`, so a limit close to 65 536 can make large
+    /// fields vanish rather than be cut.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Field, Level, Logger, TextSink, ToValue};
+    /// # use std::sync::{Arc, Mutex};
+    /// # #[derive(Clone, Default)]
+    /// # struct Shared(Arc<Mutex<Vec<u8>>>);
+    /// # impl std::io::Write for Shared {
+    /// #     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    /// #         self.0.lock().unwrap().extend_from_slice(bytes);
+    /// #         Ok(bytes.len())
+    /// #     }
+    /// #     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    /// # }
+    /// # impl Shared {
+    /// #     fn text(&self) -> String { String::from_utf8(self.0.lock().unwrap().clone()).unwrap() }
+    /// # }
+    ///
+    /// let out = Shared::default();
+    /// let sink = TextSink::new(out.clone()).timestamps(false).max_value_bytes(4);
+    /// let logger = Logger::new(sink);
+    /// logger.log(
+    ///     Level::Info,
+    ///     "app",
+    ///     &"read",
+    ///     &[
+    ///         Field::new("body", "abcdefghij".to_value()),
+    ///         Field::new("size", 10.to_value()),
+    ///     ],
+    /// );
+    /// assert_eq!(out.text(), "INFO  app \"read\" body=\"abcd…[cut]\" size=10\n");
+    /// ```
     #[must_use]
     pub fn max_value_bytes(mut self, max: usize) -> Self {
         self.options.set_max_value_bytes(max);
@@ -89,6 +432,10 @@ impl TextSink {
 
 impl Sink for TextSink {
     fn write(&self, record: &Record<'_>) -> Result<()> {
-        stub()
+        write_record(&self.writer, LineFormat::Text, &self.options, record)
+    }
+
+    fn flush(&self) -> Result<()> {
+        flush_writer(&self.writer)
     }
 }
