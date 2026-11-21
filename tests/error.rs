@@ -1,0 +1,990 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Tests of `xbase::Error` and the `error` module: catalogue 7.1 of the
+//! proposal (E1 to E24, except E23, which is `tests/error_codes.rs`).
+
+mod common;
+
+use std::error::Error as StdError;
+use std::fmt;
+use std::io;
+
+use common::{Rng, first_unsafe_char};
+use xbase::error::{echo, is_valid_code};
+use xbase::{Attr, Context, Error, ErrorKind, Report, Result};
+
+/// A valid code of exactly 64 bytes.
+const CODE_64: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// A code of 65 bytes: one too long.
+const CODE_65: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn plain(message: &'static str) -> Error {
+    Error::new(ErrorKind::Other, "test.plain", message)
+}
+
+/// An error with `depth` causes under it; the last one is an `io::Error`.
+fn nested(depth: usize) -> Error {
+    assert!(depth >= 1);
+    let mut error = plain("level 1").with_source(io::Error::other("the root"));
+    for level in 2..=depth {
+        error = Error::new(ErrorKind::Other, "test.nested", format!("level {level}"))
+            .with_source(error);
+    }
+    error
+}
+
+/// A foreign error whose cause is itself, for ever.
+#[derive(Debug)]
+struct Loop;
+
+impl fmt::Display for Loop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("round and round")
+    }
+}
+
+impl StdError for Loop {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(self)
+    }
+}
+
+#[test]
+fn a_static_message_is_kept_as_it_is() {
+    // E1
+    const MESSAGE: &str = "the JSON value is nested too deep";
+    let error = Error::new(ErrorKind::LimitExceeded, "xdata.json.depth", MESSAGE);
+    assert_eq!(error.message(), MESSAGE);
+    // The very same bytes: nothing was copied.
+    assert_eq!(error.message().as_ptr(), MESSAGE.as_ptr());
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    assert_eq!(error.code(), "xdata.json.depth");
+    assert!(error.is(ErrorKind::LimitExceeded));
+    assert!(!error.is(ErrorKind::Other));
+    assert!(error.has_code("xdata.json.depth"));
+    assert!(!error.has_code("xdata.json"));
+
+    let owned = Error::new(ErrorKind::Other, "a.b", String::from("made at run time"));
+    assert_eq!(owned.message(), "made at run time");
+}
+
+#[test]
+fn the_short_constructors_set_the_kind() {
+    // E1
+    assert_eq!(
+        Error::invalid_input("a.b", "m").kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        Error::invalid_argument("a.b", "m").kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        Error::out_of_range("a.b", "m").kind(),
+        ErrorKind::OutOfRange
+    );
+    assert_eq!(
+        Error::unsupported("a.b", "m").kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(Error::internal("a.b", "m").kind(), ErrorKind::Internal);
+    for error in [
+        Error::invalid_input("a.b", "m"),
+        Error::invalid_argument("a.b", "m"),
+        Error::out_of_range("a.b", "m"),
+        Error::unsupported("a.b", "m"),
+        Error::internal("a.b", "m"),
+    ] {
+        assert_eq!(error.code(), "a.b");
+        assert_eq!(error.message(), "m");
+    }
+}
+
+#[test]
+fn an_empty_message_is_allowed() {
+    // E2
+    let error = plain("");
+    assert_eq!(error.message(), "");
+    assert_eq!(error.to_string(), "");
+    assert_eq!(format!("{error:?}"), "[test.plain, other]");
+
+    let error = plain("").context("inner").context("outer");
+    assert_eq!(error.to_string(), "outer: inner");
+    assert_eq!(format!("{error:?}"), "outer: inner [test.plain, other]");
+}
+
+#[test]
+fn valid_and_invalid_codes() {
+    // E3
+    assert!(is_valid_code("xbase.hex.odd_length"));
+    let good = Error::new(ErrorKind::InvalidInput, "xbase.hex.odd_length", "m");
+    assert_eq!(good.code(), "xbase.hex.odd_length");
+    assert_eq!(good.attr("bad_code"), None);
+    for code in ["a.b", "a.b.c.d.e", "a1.b_2", "x.y9", "lib.area_name.x0_"] {
+        assert!(is_valid_code(code), "{code}");
+        assert_eq!(Error::new(ErrorKind::Other, code, "m").code(), code);
+    }
+
+    // (the bad code, what the attribute `bad_code` must hold)
+    let bad: &[(&'static str, &str)] = &[
+        ("", ""),
+        ("x", "x"),
+        ("X.y", "X.y"),
+        ("x..y", "x..y"),
+        (".x.y", ".x.y"),
+        ("x.y.", "x.y."),
+        ("x.1y", "x.1y"),
+        ("x.y z", "x.y z"),
+        ("x.y\n", "x.y\\n"),
+        ("x.é", "x.é"),
+        ("x._y", "x._y"),
+        ("x.y-z", "x.y-z"),
+        ("x.Y", "x.Y"),
+        (" x.y", " x.y"),
+        ("x.y\u{202e}", "x.y\\u{202e}"),
+        ("x.\u{1b}[31m", "x.\\u{1b}[31m"),
+        ("a\\b.c", "a\\\\b.c"),
+        (CODE_65, &CODE_65[..64]),
+    ];
+    for &(code, kept) in bad {
+        assert!(!is_valid_code(code), "{code:?}");
+        let error = Error::new(ErrorKind::Timeout, code, "the message");
+        assert_eq!(error.code(), "xbase.error.bad_code", "{code:?}");
+        // The kind and the message are the ones that were given.
+        assert_eq!(error.kind(), ErrorKind::Timeout);
+        assert_eq!(error.message(), "the message");
+        assert_eq!(
+            error.attr("bad_code"),
+            Some(&Attr::from(kept.to_string())),
+            "{code:?}"
+        );
+        assert_eq!(first_unsafe_char(&format!("{error:?}")), None);
+    }
+}
+
+#[test]
+fn a_long_bad_code_is_cut_on_a_character_border() {
+    // E3
+    // 63 ASCII bytes, then a two-byte character: the cut at 64 bytes
+    // would split it, so only 63 bytes are kept.
+    let code: &'static str = Box::leak(format!("{}é.tail", "a".repeat(63)).into_boxed_str());
+    let error = Error::new(ErrorKind::Other, code, "m");
+    assert_eq!(error.code(), "xbase.error.bad_code");
+    assert_eq!(error.attr("bad_code"), Some(&Attr::from("a".repeat(63))));
+
+    // A huge bad code costs 64 bytes, not its own size.
+    let huge: &'static str = Box::leak("Z".repeat(1 << 20).into_boxed_str());
+    let error = Error::new(ErrorKind::Other, huge, "m");
+    assert_eq!(error.attr("bad_code"), Some(&Attr::from("Z".repeat(64))));
+    assert!(format!("{error:?}").len() < 200);
+}
+
+#[test]
+fn a_code_of_64_bytes_is_valid() {
+    // E4
+    assert_eq!(CODE_64.len(), 64);
+    assert_eq!(CODE_65.len(), 65);
+    assert!(is_valid_code(CODE_64));
+    assert!(!is_valid_code(CODE_65));
+    let error = Error::new(ErrorKind::Other, CODE_64, "m");
+    assert_eq!(error.code(), CODE_64);
+    assert_eq!(error.attr("bad_code"), None);
+}
+
+#[test]
+fn context_frames_are_capped_at_32() {
+    // E5
+    let mut error = plain("the message");
+    for n in 1..=32 {
+        error = error.context(format!("c{n}"));
+    }
+    let frames: Vec<&str> = error.contexts().collect();
+    assert_eq!(frames.len(), 32);
+    assert_eq!(frames[0], "c32");
+    assert_eq!(frames[31], "c1");
+    let text = error.to_string();
+    assert!(text.starts_with("c32: c31: c30: "), "{text}");
+    assert!(text.ends_with(": c2: c1: the message"), "{text}");
+    assert!(!text.contains("more"));
+
+    // The 33rd frame is dropped and counted.
+    let error = error.context("c33");
+    assert_eq!(error.contexts().count(), 32);
+    assert_eq!(error.contexts().next(), Some("c32"));
+    let text = error.to_string();
+    assert!(text.starts_with("c32: c31: "), "{text}");
+    assert!(text.ends_with(": c1: the message (1 more)"), "{text}");
+
+    // A loop that adds a frame each round cannot grow the error.
+    let mut error = error;
+    for _ in 33..1_000 {
+        error = error.context("again");
+    }
+    assert_eq!(error.contexts().count(), 32);
+    let text = error.to_string();
+    assert!(text.ends_with(": c1: the message (968 more)"), "{text}");
+    assert!(!text.contains("again"));
+    assert!(format!("{error:?}").contains("the message (968 more) [test.plain, other]"));
+}
+
+#[test]
+fn attributes_are_capped_at_16() {
+    // E6
+    const KEYS: [&str; 17] = [
+        "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10", "k11", "k12", "k13",
+        "k14", "k15", "k16",
+    ];
+    let mut error = plain("m");
+    for (n, key) in KEYS.iter().take(16).enumerate() {
+        error = error.with_attr(key, n);
+    }
+    assert_eq!(error.attrs().count(), 16);
+    for (n, key) in KEYS.iter().take(16).enumerate() {
+        assert_eq!(error.attr(key), Some(&Attr::U64(n as u64)));
+    }
+
+    // A 17th key is dropped.
+    let error = error.with_attr(KEYS[16], 16u8);
+    assert_eq!(error.attrs().count(), 16);
+    assert_eq!(error.attr("k16"), None);
+
+    // Setting a key again replaces the value, also at the cap, and keeps
+    // the place of the key.
+    let error = error.with_attr("k3", "new").with_attr("k3", -3i64);
+    assert_eq!(error.attrs().count(), 16);
+    assert_eq!(error.attr("k3"), Some(&Attr::I64(-3)));
+    let keys: Vec<&str> = error.attrs().map(|(key, _)| key).collect();
+    assert_eq!(keys, &KEYS[..16]);
+
+    let twice = plain("m").with_attr("a", 1u8).with_attr("a", 2u8);
+    assert_eq!(twice.attrs().count(), 1);
+    assert_eq!(twice.attr("a"), Some(&Attr::U64(2)));
+}
+
+#[test]
+fn attribute_values_convert_from_plain_types() {
+    // E6
+    let error = plain("m")
+        .with_attr("u8", 1u8)
+        .with_attr("u16", 2u16)
+        .with_attr("u32", 3u32)
+        .with_attr("u64", u64::MAX)
+        .with_attr("usize", usize::MAX)
+        .with_attr("i8", -1i8)
+        .with_attr("i16", -2i16)
+        .with_attr("i32", -3i32)
+        .with_attr("i64", i64::MIN)
+        .with_attr("isize", isize::MIN)
+        .with_attr("bool", true)
+        .with_attr("str", "text")
+        .with_attr("string", String::from("owned"));
+    assert_eq!(error.attr("u8"), Some(&Attr::U64(1)));
+    assert_eq!(error.attr("u16"), Some(&Attr::U64(2)));
+    assert_eq!(error.attr("u32"), Some(&Attr::U64(3)));
+    assert_eq!(error.attr("u64"), Some(&Attr::U64(u64::MAX)));
+    assert_eq!(error.attr("usize"), Some(&Attr::U64(usize::MAX as u64)));
+    assert_eq!(error.attr("i8"), Some(&Attr::I64(-1)));
+    assert_eq!(error.attr("i16"), Some(&Attr::I64(-2)));
+    assert_eq!(error.attr("i32"), Some(&Attr::I64(-3)));
+    assert_eq!(error.attr("i64"), Some(&Attr::I64(i64::MIN)));
+    assert_eq!(error.attr("isize"), Some(&Attr::I64(isize::MIN as i64)));
+    assert_eq!(error.attr("bool"), Some(&Attr::Bool(true)));
+    assert_eq!(error.attr("str"), Some(&Attr::Str("text".into())));
+    assert_eq!(error.attr("string"), Some(&Attr::Str("owned".into())));
+    assert_eq!(error.attr(""), None);
+}
+
+#[test]
+fn position_is_the_unsigned_attribute() {
+    // E7
+    assert_eq!(
+        plain("m").with_attr("position", 17usize).position(),
+        Some(17)
+    );
+    assert_eq!(plain("m").with_attr("position", 0u8).position(), Some(0));
+    assert_eq!(
+        plain("m").with_attr("position", u64::MAX).position(),
+        Some(u64::MAX)
+    );
+    assert_eq!(plain("m").with_attr("position", "five").position(), None);
+    assert_eq!(plain("m").with_attr("position", 5i32).position(), None);
+    assert_eq!(plain("m").with_attr("position", true).position(), None);
+    assert_eq!(plain("m").with_attr("pos", 5u8).position(), None);
+    assert_eq!(plain("m").position(), None);
+}
+
+#[test]
+fn a_second_source_replaces_the_first() {
+    // E8
+    let error = plain("m")
+        .with_source(io::Error::other("first"))
+        .with_source(fmt::Error);
+    let source = error.source().unwrap();
+    assert!(source.is::<fmt::Error>());
+    assert_eq!(error.chain().count(), 2);
+    assert!(error.find_source::<io::Error>().is_none());
+    assert!(plain("m").source().is_none());
+}
+
+#[test]
+fn a_chain_of_five_causes() {
+    // E9
+    let error = nested(5);
+    let texts: Vec<String> = error.chain().map(|e| e.to_string()).collect();
+    assert_eq!(
+        texts,
+        [
+            "level 5", "level 4", "level 3", "level 2", "level 1", "the root"
+        ]
+    );
+    assert_eq!(error.root_cause().to_string(), "the root");
+    assert!(error.root_cause().is::<io::Error>());
+
+    // With no cause, the error is its own root.
+    let alone = plain("alone");
+    assert_eq!(alone.chain().count(), 1);
+    assert_eq!(alone.root_cause().to_string(), "alone");
+    assert!(alone.root_cause().is::<Error>());
+}
+
+#[test]
+fn a_cause_loop_stops_after_32_steps() {
+    // E10
+    let error = plain("the top").with_source(Loop);
+    // The error itself and 32 causes.
+    assert_eq!(error.chain().count(), 33);
+    assert_eq!(error.root_cause().to_string(), "round and round");
+    assert!(error.find_source::<io::Error>().is_none());
+
+    let report = error.report().to_string();
+    assert_eq!(report.matches("caused by: round and round").count(), 32);
+    assert_eq!(report.lines().count(), 33);
+    assert_eq!(format!("{error:?}"), report);
+    // Display never walks the chain.
+    assert_eq!(error.to_string(), "the top");
+}
+
+#[test]
+fn find_source_looks_32_causes_deep() {
+    // E11
+    for depth in [1, 2, 5, 31, 32] {
+        let error = nested(depth);
+        let found = error.find_source::<io::Error>();
+        assert_eq!(
+            found.map(|e| e.to_string()),
+            Some("the root".to_string()),
+            "depth {depth}"
+        );
+    }
+    // One step past the cap is not reached.
+    assert!(nested(33).find_source::<io::Error>().is_none());
+    assert_eq!(nested(33).chain().count(), 33);
+    assert_eq!(nested(40).chain().count(), 33);
+
+    // Absent types, and the error itself, are not found.
+    assert!(nested(3).find_source::<fmt::Error>().is_none());
+    assert!(plain("m").find_source::<Error>().is_none());
+    // A cause that is an xbase error is found.
+    let outer = nested(3);
+    let inner = outer.find_source::<Error>().unwrap();
+    assert_eq!(inner.message(), "level 2");
+}
+
+#[test]
+fn unsafe_characters_are_escaped_when_printed() {
+    // E12
+    const RAW: &str = "a\nb\rc\u{1b}[31md\u{202e}e\u{2028}f\0g\"h";
+    const ESCAPED: &str = "a\\nb\\rc\\u{1b}[31md\\u{202e}e\\u{2028}f\\u{0}g\"h";
+
+    let error = Error::new(ErrorKind::Other, "test.raw", RAW)
+        .context(RAW)
+        .with_attr("note", RAW)
+        .with_source(io::Error::other(RAW));
+
+    // The stored text is not changed.
+    assert_eq!(error.message(), RAW);
+    assert_eq!(error.contexts().next(), Some(RAW));
+    assert_eq!(error.attr("note"), Some(&Attr::from(RAW)));
+
+    let display = error.to_string();
+    assert_eq!(display, format!("{ESCAPED}: {ESCAPED}"));
+    assert_eq!(first_unsafe_char(&display), None);
+    assert_eq!(display.lines().count(), 1);
+
+    let debug = format!("{error:?}");
+    // One line for the error, one for the cause; nothing else breaks a line.
+    assert_eq!(debug.lines().count(), 2);
+    assert_eq!(first_unsafe_char(&debug.replace('\n', "")), None);
+    assert!(
+        debug.ends_with(&format!("\ncaused by: {ESCAPED}")),
+        "{debug}"
+    );
+    // Inside an attribute value the quote is escaped too.
+    assert!(
+        debug.contains(&format!("note=\"{}\"", ESCAPED.replace('"', "\\\""))),
+        "{debug}"
+    );
+    assert_eq!(format!("{error:#?}"), debug);
+    assert_eq!(error.report().to_string(), debug);
+
+    // A backslash is doubled, so the escapes cannot be faked.
+    assert_eq!(plain("a\\nb").to_string(), "a\\\\nb");
+}
+
+#[test]
+fn every_hostile_character_is_escaped() {
+    // E12
+    for &c in common::HOSTILE_CHARS {
+        let text = format!("x{c}y");
+        let error = Error::new(ErrorKind::Other, "test.raw", text.clone())
+            .context(text.clone())
+            .with_attr("k", text.clone())
+            .with_source(io::Error::other(text.clone()));
+        let cp = u32::from(c);
+        assert_eq!(first_unsafe_char(&error.to_string()), None, "U+{cp:04X}");
+        let debug = format!("{error:?}");
+        assert_eq!(debug.matches('\n').count(), 1, "U+{cp:04X}");
+        assert_eq!(
+            first_unsafe_char(&debug.replace('\n', "")),
+            None,
+            "U+{cp:04X}"
+        );
+        assert_eq!(first_unsafe_char(&echo(&text)), None, "U+{cp:04X}");
+        assert_eq!(error.message(), text);
+    }
+}
+
+#[test]
+fn random_text_prints_as_one_safe_line() {
+    // E12 (property 10 of proposal 8.4)
+    let mut rng = Rng::new(common::DEFAULT_SEED);
+    for case in 0..common::DEFAULT_CASES {
+        let mut error = Error::new(ErrorKind::Other, "test.random", rng.string(40));
+        for _ in 0..rng.range(0, 4) {
+            error = error.context(rng.string(20));
+        }
+        if rng.bool() {
+            error = error.with_attr("text", rng.string(20));
+        }
+        if rng.bool() {
+            error = error.with_source(io::Error::other(rng.string(20)));
+        }
+        let display = error.to_string();
+        assert_eq!(
+            first_unsafe_char(&display),
+            None,
+            "case {case}: {display:?}"
+        );
+        let debug = format!("{error:?}");
+        let lines: Vec<&str> = debug.split('\n').collect();
+        assert_eq!(lines.len(), error.chain().count(), "case {case}");
+        for line in lines {
+            assert_eq!(first_unsafe_char(line), None, "case {case}: {line:?}");
+        }
+    }
+}
+
+#[test]
+fn the_debug_form() {
+    // E13
+    let error = Error::invalid_input("xbase.base64.invalid_char", "invalid base64 character")
+        .with_attr("position", 5usize)
+        .context("decoding the key");
+    assert_eq!(
+        format!("{error:?}"),
+        "decoding the key: invalid base64 character [xbase.base64.invalid_char, invalid_input] position=5"
+    );
+    assert_eq!(format!("{error:#?}"), format!("{error:?}"));
+    assert_eq!(
+        error.to_string(),
+        "decoding the key: invalid base64 character"
+    );
+
+    // Attributes of each type, in the order they were set.
+    let error = plain("m")
+        .with_attr("needed", 8u8)
+        .with_attr("delta", -2i8)
+        .with_attr("strict", false)
+        .with_attr("field", "user name");
+    assert_eq!(
+        format!("{error:?}"),
+        "m [test.plain, other] needed=8 delta=-2 strict=false field=\"user name\""
+    );
+
+    // One `caused by:` line per cause. A cause that is an xbase error
+    // shows its code, kind and attributes as well.
+    let low = io::Error::new(io::ErrorKind::NotFound, "no such file");
+    let middle = Error::from(low).context("reading the key file");
+    let top = Error::internal("app.start.failed", "cannot start")
+        .with_source(middle)
+        .context("starting the server");
+    assert_eq!(
+        format!("{top:?}"),
+        "starting the server: cannot start [app.start.failed, internal]\n\
+         caused by: reading the key file: no such file [std.io, not_found]\n\
+         caused by: no such file"
+    );
+    assert_eq!(top.to_string(), "starting the server: cannot start");
+
+    // `Report` prints the same text with `{}` and with `{:?}`.
+    let report: Report<'_> = top.report();
+    assert_eq!(report.to_string(), format!("{top:?}"));
+    assert_eq!(format!("{report:?}"), format!("{top:?}"));
+    assert!(!report.to_string().ends_with('\n'));
+}
+
+#[test]
+fn a_failed_main_prints_the_report() {
+    // E13
+    fn run() -> Result<()> {
+        Err(Error::invalid_input("app.args.bad", "bad argument").context("reading the arguments"))
+    }
+    let shown = format!("{:?}", run().unwrap_err());
+    assert_eq!(
+        shown,
+        "reading the arguments: bad argument [app.args.bad, invalid_input]"
+    );
+}
+
+#[test]
+fn a_clone_is_equal_in_every_part() {
+    // E14
+    let error = Error::new(ErrorKind::Exhausted, "test.clone", "the message")
+        .context("inner")
+        .context("outer")
+        .with_attr("position", 3u8)
+        .with_attr("name", "x")
+        .with_source(io::Error::other("the cause"));
+    let copy = error.clone();
+    assert_eq!(copy.kind(), error.kind());
+    assert_eq!(copy.code(), error.code());
+    assert_eq!(copy.message(), error.message());
+    assert_eq!(
+        copy.contexts().collect::<Vec<_>>(),
+        error.contexts().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        copy.attrs().collect::<Vec<_>>(),
+        error.attrs().collect::<Vec<_>>()
+    );
+    assert_eq!(copy.to_string(), error.to_string());
+    assert_eq!(format!("{copy:?}"), format!("{error:?}"));
+
+    // The cause is shared, not copied: both point at the same value.
+    let a = error.source().unwrap() as *const dyn StdError as *const u8;
+    let b = copy.source().unwrap() as *const dyn StdError as *const u8;
+    assert_eq!(a, b);
+
+    // Changing the copy leaves the original alone.
+    let changed = copy.context("more").with_attr("position", 9u8);
+    assert_eq!(error.contexts().count(), 2);
+    assert_eq!(error.position(), Some(3));
+    assert_eq!(changed.contexts().count(), 3);
+    assert_eq!(changed.position(), Some(9));
+    drop(error);
+    assert_eq!(changed.source().unwrap().to_string(), "the cause");
+}
+
+#[test]
+fn the_types_are_send_and_sync() {
+    // E15
+    fn send_sync<T: Send + Sync>() {}
+    fn send_sync_static<T: Send + Sync + 'static>() {}
+    fn is_clone<T: Clone>() {}
+    send_sync_static::<Error>();
+    send_sync_static::<ErrorKind>();
+    send_sync_static::<Attr>();
+    send_sync::<Report<'_>>();
+    send_sync_static::<Result<u8>>();
+    is_clone::<Error>();
+
+    // An error can cross a thread border and come back.
+    let error = plain("made here").with_source(io::Error::other("the cause"));
+    let back = std::thread::spawn(move || error.context("seen there"))
+        .join()
+        .unwrap();
+    assert_eq!(back.to_string(), "seen there: made here");
+}
+
+#[test]
+fn an_error_is_one_pointer_wide() {
+    // E16
+    assert_eq!(size_of::<Error>(), size_of::<usize>());
+    assert_eq!(size_of::<Result<()>>(), size_of::<usize>());
+    assert_eq!(size_of::<Option<Error>>(), size_of::<usize>());
+    assert!(size_of::<Result<u64>>() <= 2 * size_of::<u64>());
+}
+
+#[test]
+fn io_errors_map_by_their_kind() {
+    // E17
+    let table = [
+        (io::ErrorKind::NotFound, ErrorKind::NotFound),
+        (io::ErrorKind::PermissionDenied, ErrorKind::PermissionDenied),
+        (io::ErrorKind::AlreadyExists, ErrorKind::AlreadyExists),
+        (io::ErrorKind::TimedOut, ErrorKind::Timeout),
+        (io::ErrorKind::OutOfMemory, ErrorKind::OutOfMemory),
+        (io::ErrorKind::Unsupported, ErrorKind::Unsupported),
+        (io::ErrorKind::InvalidInput, ErrorKind::InvalidArgument),
+        (io::ErrorKind::InvalidData, ErrorKind::InvalidInput),
+        (io::ErrorKind::Interrupted, ErrorKind::Io),
+        (io::ErrorKind::UnexpectedEof, ErrorKind::Io),
+        (io::ErrorKind::BrokenPipe, ErrorKind::Io),
+        (io::ErrorKind::ConnectionRefused, ErrorKind::Io),
+        (io::ErrorKind::WouldBlock, ErrorKind::Io),
+        (io::ErrorKind::WriteZero, ErrorKind::Io),
+        (io::ErrorKind::Other, ErrorKind::Io),
+    ];
+    for (from, to) in table {
+        let error = Error::from(io::Error::new(from, "the text"));
+        assert_eq!(error.kind(), to, "{from:?}");
+        assert_eq!(error.code(), "std.io");
+        assert_eq!(error.message(), "the text");
+        let source = error.source().unwrap();
+        let inner = source.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(inner.kind(), from);
+        assert_eq!(error.find_source::<io::Error>().unwrap().kind(), from);
+    }
+
+    // A real one, from the operating system.
+    let real = std::fs::read("/this/path/does/not/exist/xbase").unwrap_err();
+    let error = Error::from(real);
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+    assert_eq!(error.code(), "std.io");
+}
+
+#[test]
+fn a_from_utf8_error_drops_the_bytes() {
+    // E18
+    let mut bytes = b"SECRET-KEY-MATERIAL-".to_vec();
+    bytes.push(0xFF);
+    bytes.extend_from_slice(b"-MORE-SECRET");
+    let from_utf8 = String::from_utf8(bytes).unwrap_err();
+    let position = from_utf8.utf8_error().valid_up_to();
+    let error = Error::from(from_utf8);
+
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(error.code(), "std.utf8");
+    // The cause is the small `Utf8Error`, not the error that owns the bytes.
+    assert!(error.find_source::<std::string::FromUtf8Error>().is_none());
+    let cause = error.find_source::<std::str::Utf8Error>().unwrap();
+    assert_eq!(cause.valid_up_to(), position);
+
+    let mut shown = vec![error.to_string(), format!("{error:?}")];
+    shown.push(error.message().to_string());
+    for item in error.chain() {
+        shown.push(item.to_string());
+        shown.push(format!("{item:?}"));
+    }
+    for (key, value) in error.attrs() {
+        shown.push(format!("{key} {value:?}"));
+    }
+    for text in shown {
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(!text.contains("KEY"), "{text}");
+    }
+}
+
+#[test]
+fn the_question_mark_converts_std_errors() {
+    // E19
+    fn io_error() -> Result<()> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "no"))?;
+        Ok(())
+    }
+    fn parse_int() -> Result<u8> {
+        Ok("x1".parse::<u8>()?)
+    }
+    fn parse_float() -> Result<f64> {
+        Ok("one".parse::<f64>()?)
+    }
+    fn parse_char() -> Result<char> {
+        Ok("ab".parse::<char>()?)
+    }
+    fn parse_addr() -> Result<std::net::IpAddr> {
+        Ok("not an address".parse::<std::net::IpAddr>()?)
+    }
+    fn utf8(bytes: &[u8]) -> Result<&str> {
+        Ok(std::str::from_utf8(bytes)?)
+    }
+    fn from_utf8(bytes: Vec<u8>) -> Result<String> {
+        Ok(String::from_utf8(bytes)?)
+    }
+    fn int_conversion() -> Result<u8> {
+        Ok(u8::try_from(300u32)?)
+    }
+    fn system_time() -> Result<std::time::Duration> {
+        let later = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        Ok(std::time::UNIX_EPOCH.duration_since(later)?)
+    }
+    fn format() -> Result<()> {
+        Err(fmt::Error)?;
+        Ok(())
+    }
+    fn reserve() -> Result<()> {
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.try_reserve(usize::MAX)?;
+        Ok(())
+    }
+
+    let invalid = vec![b'a', 0xC3, 0x28];
+    let cases: Vec<(Error, ErrorKind, &str)> = vec![
+        (
+            io_error().unwrap_err(),
+            ErrorKind::PermissionDenied,
+            "std.io",
+        ),
+        (
+            parse_int().unwrap_err(),
+            ErrorKind::InvalidInput,
+            "std.parse_int",
+        ),
+        (
+            parse_float().unwrap_err(),
+            ErrorKind::InvalidInput,
+            "std.parse_float",
+        ),
+        (
+            parse_char().unwrap_err(),
+            ErrorKind::InvalidInput,
+            "std.parse_char",
+        ),
+        (
+            parse_addr().unwrap_err(),
+            ErrorKind::InvalidInput,
+            "std.addr_parse",
+        ),
+        (
+            utf8(&invalid).unwrap_err(),
+            ErrorKind::InvalidInput,
+            "std.utf8",
+        ),
+        (
+            from_utf8(invalid.clone()).unwrap_err(),
+            ErrorKind::InvalidInput,
+            "std.utf8",
+        ),
+        (
+            int_conversion().unwrap_err(),
+            ErrorKind::InvalidInput,
+            "std.int_conversion",
+        ),
+        (
+            system_time().unwrap_err(),
+            ErrorKind::OutOfRange,
+            "std.time",
+        ),
+        (format().unwrap_err(), ErrorKind::Other, "std.fmt"),
+        (reserve().unwrap_err(), ErrorKind::OutOfMemory, "std.alloc"),
+    ];
+    for (error, kind, code) in cases {
+        assert_eq!(error.kind(), kind, "{code}");
+        assert_eq!(error.code(), code);
+        // The message is the text of the std error, which is the cause.
+        let cause = error.source().unwrap();
+        assert_eq!(error.message(), cause.to_string(), "{code}");
+        assert!(!error.message().is_empty(), "{code}");
+        assert_eq!(error.chain().count(), 2, "{code}");
+    }
+    assert!(
+        parse_int()
+            .unwrap_err()
+            .find_source::<std::num::ParseIntError>()
+            .is_some()
+    );
+    assert!(
+        int_conversion()
+            .unwrap_err()
+            .find_source::<std::num::TryFromIntError>()
+            .is_some()
+    );
+    assert!(
+        system_time()
+            .unwrap_err()
+            .find_source::<std::time::SystemTimeError>()
+            .is_some()
+    );
+    assert!(
+        reserve()
+            .unwrap_err()
+            .find_source::<std::collections::TryReserveError>()
+            .is_some()
+    );
+    assert!(
+        parse_addr()
+            .unwrap_err()
+            .find_source::<std::net::AddrParseError>()
+            .is_some()
+    );
+}
+
+#[test]
+fn context_on_a_result() {
+    // E20
+    // On a std error: converts and adds the frame.
+    let failed: std::result::Result<u8, io::Error> =
+        Err(io::Error::new(io::ErrorKind::NotFound, "no such file"));
+    let error = failed.context("reading the key file").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+    assert_eq!(error.code(), "std.io");
+    assert_eq!(error.to_string(), "reading the key file: no such file");
+
+    // On an xbase error: adds the frame.
+    let failed: Result<u8> = Err(plain("bad"));
+    let error = failed
+        .context("inner")
+        .with_context(|| format!("outer {}", 7))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "outer 7: inner: bad");
+    assert_eq!(error.code(), "test.plain");
+
+    // An `Ok` passes through untouched, and the closure is not called.
+    let fine: std::result::Result<u8, io::Error> = Ok(7);
+    assert_eq!(fine.context("never shown").unwrap(), 7);
+    let fine: Result<String> = Ok(String::from("value"));
+    let mut called = false;
+    let value = fine
+        .with_context(|| {
+            called = true;
+            "never made"
+        })
+        .unwrap();
+    assert_eq!(value, "value");
+    assert!(!called);
+
+    // The closure is called exactly once on an error.
+    let mut calls = 0;
+    let failed: std::result::Result<u8, fmt::Error> = Err(fmt::Error);
+    let error = failed
+        .with_context(|| {
+            calls += 1;
+            "writing"
+        })
+        .unwrap_err();
+    assert_eq!(calls, 1);
+    assert_eq!(error.code(), "std.fmt");
+    assert!(error.to_string().starts_with("writing: "));
+
+    // Static and owned text both work.
+    let failed: Result<()> = Err(plain("bad"));
+    assert_eq!(
+        failed
+            .context(String::from("owned"))
+            .unwrap_err()
+            .to_string(),
+        "owned: bad"
+    );
+}
+
+#[test]
+fn the_names_of_the_kinds_are_pinned() {
+    // E21
+    let table = [
+        (ErrorKind::InvalidInput, "invalid_input"),
+        (ErrorKind::InvalidArgument, "invalid_argument"),
+        (ErrorKind::OutOfRange, "out_of_range"),
+        (ErrorKind::LimitExceeded, "limit_exceeded"),
+        (ErrorKind::NotFound, "not_found"),
+        (ErrorKind::AlreadyExists, "already_exists"),
+        (ErrorKind::PermissionDenied, "permission_denied"),
+        (ErrorKind::Unsupported, "unsupported"),
+        (ErrorKind::Unavailable, "unavailable"),
+        (ErrorKind::Timeout, "timeout"),
+        (ErrorKind::Io, "io"),
+        (ErrorKind::Exhausted, "exhausted"),
+        (ErrorKind::OutOfMemory, "out_of_memory"),
+        (ErrorKind::Cancelled, "cancelled"),
+        (ErrorKind::Internal, "internal"),
+        (ErrorKind::Other, "other"),
+    ];
+    assert_eq!(table.len(), 16);
+    let mut seen = std::collections::HashSet::new();
+    for (kind, name) in table {
+        assert_eq!(kind.as_str(), name);
+        assert_eq!(kind.to_string(), name);
+        assert!(seen.insert(name), "{name} is there twice");
+        assert!(
+            name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+            "{name}"
+        );
+        // The kind shows up by this name in the report.
+        let error = Error::new(kind, "a.b", "m");
+        assert_eq!(format!("{error:?}"), format!("m [a.b, {name}]"));
+    }
+    // `as_str` works in a constant.
+    const NAME: &str = ErrorKind::Io.as_str();
+    assert_eq!(NAME, "io");
+}
+
+#[test]
+fn echo_cuts_and_escapes() {
+    // E22
+    assert_eq!(echo(""), "");
+    assert_eq!(echo("config.toml"), "config.toml");
+
+    let exact = "x".repeat(120);
+    assert_eq!(echo(&exact), exact);
+    assert_eq!(echo(&"x".repeat(121)), exact);
+    assert_eq!(echo(&"x".repeat(100_000)), exact);
+
+    // 200 four-byte characters: 120 characters are kept, cut on a border.
+    let wide = "\u{1f600}".repeat(200);
+    let cut = echo(&wide);
+    assert_eq!(cut.chars().count(), 120);
+    assert_eq!(cut.len(), 480);
+    assert_eq!(cut, "\u{1f600}".repeat(120));
+
+    // Mixed widths, with the cut right after a multi-byte character.
+    let mixed = format!("{}é{}", "a".repeat(119), "b".repeat(50));
+    assert_eq!(echo(&mixed), format!("{}é", "a".repeat(119)));
+
+    // Control and direction characters are escaped; a quote is kept.
+    assert_eq!(echo("a\nb\tc\rd"), "a\\nb\\tc\\rd");
+    assert_eq!(echo("\u{1b}[2J"), "\\u{1b}[2J");
+    assert_eq!(echo("\u{202e}txt.exe"), "\\u{202e}txt.exe");
+    assert_eq!(echo("a\0b"), "a\\u{0}b");
+    assert_eq!(echo("say \"hi\""), "say \"hi\"");
+    assert_eq!(echo("back\\slash"), "back\\\\slash");
+
+    // The cut counts characters of the input, before escaping.
+    let breaks = "\n".repeat(500);
+    assert_eq!(echo(&breaks), "\\n".repeat(120));
+
+    let mut rng = Rng::new(22);
+    for _ in 0..2_000 {
+        let input = rng.string(300);
+        let out = echo(&input);
+        assert_eq!(first_unsafe_char(&out), None);
+        // Each character gives at most `\u{10ffff}`: ten bytes.
+        assert!(out.len() <= 120 * 10);
+    }
+}
+
+#[test]
+fn an_error_goes_into_a_boxed_std_error() {
+    // E24
+    fn boxed() -> std::result::Result<(), Box<dyn StdError + Send + Sync>> {
+        let failed: Result<()> = Err(plain("inside").context("outside"));
+        failed?;
+        Ok(())
+    }
+    fn boxed_plain() -> std::result::Result<(), Box<dyn StdError>> {
+        Err(plain("inside"))?;
+        Ok(())
+    }
+    let error = boxed().unwrap_err();
+    assert_eq!(error.to_string(), "outside: inside");
+    // It is still the same type inside the box.
+    let inner = error.downcast_ref::<Error>().unwrap();
+    assert_eq!(inner.code(), "test.plain");
+    assert_eq!(boxed_plain().unwrap_err().to_string(), "inside");
+
+    // And it can be the cause of any other error type.
+    let wrapped = io::Error::other(plain("inside"));
+    assert_eq!(wrapped.to_string(), "inside");
+    let as_dyn: &(dyn StdError + 'static) = &plain("x");
+    assert!(as_dyn.is::<Error>());
+}
