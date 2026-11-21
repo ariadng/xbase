@@ -512,7 +512,8 @@ impl Error {
     }
 
     /// Cuts the cause chain so that at most `keep` causes stay below
-    /// this error, and counts the ones that went.
+    /// this error, and counts the ones that went, on this error and on
+    /// every cause that stays.
     ///
     /// The cut is made `keep` levels down. When the walk meets a cause
     /// that a clone shares, or one that is not an [`Error`], before
@@ -531,11 +532,14 @@ impl Error {
                 None => break,
             }
         }
-        // Walk again, set the new depths, and cut below the last level.
+        // Walk again: every level above the cut gets its new depth and
+        // the count of what went from below it. Then cut below the last.
+        let cut = before.saturating_sub(reach);
         let mut level: &mut Error = self;
         let mut below = reach;
         while below > 0 {
             level.0.cause_depth = below;
+            level.0.causes_dropped = level.0.causes_dropped.saturating_add(cut);
             let Some(next) = level.own_cause_mut() else {
                 // The first walk came this far, so this one does too.
                 return;
@@ -546,9 +550,7 @@ impl Error {
         level.0.source = None;
         level.0.source_is_message = false;
         level.0.cause_depth = 0;
-        level.0.causes_dropped = 0;
-        let cut = before.saturating_sub(reach);
-        self.0.causes_dropped = self.0.causes_dropped.saturating_add(cut);
+        level.0.causes_dropped = level.0.causes_dropped.saturating_add(cut);
     }
 
     /// Writes the one-line text: the frames, outermost first, then the
@@ -952,6 +954,16 @@ mod tests {
             cause = current.source();
         }
         assert_eq!(real, CAUSE_DEPTH_AFTER_CUT + 1);
+        // Every cause that stayed knows how many went from below it.
+        let mut cause = StdError::source(&error);
+        while let Some(current) = cause {
+            let own = current.downcast_ref::<Error>().unwrap();
+            assert_eq!(
+                own.0.causes_dropped,
+                MAX_CAUSE_DEPTH - CAUSE_DEPTH_AFTER_CUT
+            );
+            cause = current.source();
+        }
         // A new cause replaces the count with its own.
         let error = error.with_source(std::fmt::Error);
         assert_eq!((error.0.cause_depth, error.0.causes_dropped), (1, 0));

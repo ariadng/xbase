@@ -46,8 +46,8 @@ use crate::util::escape::{Form, write_plain_escaped, write_text_escaped};
 ///   `A-Z a-z 0-9 _ . -` is written as `_`, and an empty key as `_`. A
 ///   number or a boolean stands bare; a text value is in double quotes
 ///   with `"` and `\` escaped.
-/// - `(N causes dropped)` ends the line when causes were dropped at the
-///   depth cap of [`Error::with_source`].
+/// - `(N causes dropped)` ends the first line when causes were dropped
+///   at the depth cap of [`Error::with_source`].
 /// - Nothing can start a new line: every line break in data is escaped.
 ///
 /// # What is left out
@@ -239,7 +239,7 @@ fn line_needs_quotes(error: &Error) -> bool {
 
 /// Writes the whole report of `error`. No line break at the end.
 pub(super) fn write_report(f: &mut fmt::Formatter<'_>, error: &Error) -> fmt::Result {
-    write_summary(f, error)?;
+    write_summary(f, error, true)?;
     // An error converted from a std error says in its message what its
     // cause would say again.
     let mut skip = error.0.source_is_message;
@@ -252,7 +252,7 @@ pub(super) fn write_report(f: &mut fmt::Formatter<'_>, error: &Error) -> fmt::Re
         }
         f.write_str("\ncaused by: ")?;
         match own {
-            Some(inner) => write_summary(f, inner)?,
+            Some(inner) => write_summary(f, inner, false)?,
             None => {
                 // A foreign error prints whatever it likes, and may fail.
                 let text = foreign_text(&cause);
@@ -269,8 +269,11 @@ pub(super) fn write_report(f: &mut fmt::Formatter<'_>, error: &Error) -> fmt::Re
     Ok(())
 }
 
-/// Writes `text [code, kind] key=value ...` for one error.
-fn write_summary(f: &mut fmt::Formatter<'_>, error: &Error) -> fmt::Result {
+/// Writes `text [code, kind] key=value ...` for one error. The count
+/// of causes dropped at the depth cap is written for the first line of
+/// a report only: every cause that stayed carries the same count, and
+/// once is enough.
+fn write_summary(f: &mut fmt::Formatter<'_>, error: &Error, first_line: bool) -> fmt::Result {
     let has_text = !error.0.message.is_empty() || !error.0.context.is_empty();
     if has_text {
         if line_needs_quotes(error) {
@@ -302,7 +305,7 @@ fn write_summary(f: &mut fmt::Formatter<'_>, error: &Error) -> fmt::Result {
             }
         }
     }
-    if error.0.causes_dropped > 0 {
+    if first_line && error.0.causes_dropped > 0 {
         write!(f, " ({} causes dropped)", error.0.causes_dropped)?;
     }
     Ok(())

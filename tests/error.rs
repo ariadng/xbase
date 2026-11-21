@@ -1194,8 +1194,14 @@ fn a_chain_at_the_depth_cap_is_whole() {
 
     let error = plain("one more").with_source(error);
     assert_eq!(depth(&error), (513, "level 512".to_string()));
+    let report = format!("{error:?}");
+    assert!(report.starts_with("one more [test.plain, other] (512 causes dropped)\n"));
+    // The count is on the first line only.
+    assert_eq!(report.matches("causes dropped").count(), 1);
+    // A cause that is taken out and printed by itself says it too.
+    let cause = error.find_source::<Error>().unwrap();
     assert!(
-        format!("{error:?}").starts_with("one more [test.plain, other] (512 causes dropped)\n")
+        format!("{cause:?}").starts_with("level 1024 [test.nested, other] (512 causes dropped)\n")
     );
     // A foreign cause counts as one and is never cut.
     let error = plain("top").with_source(Loop);
