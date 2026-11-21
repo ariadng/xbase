@@ -128,7 +128,17 @@ fn empty_text_is_empty_bytes() {
 fn one_more_than_a_multiple_of_four_is_an_invalid_length() {
     // B4
     for codec in all_padding_modes() {
-        for text in ["Z", "Zm9vY", "Zm9vYmFyZ", "=", "Zm9v=", "!", "Zm9v!"] {
+        // Every character is in the alphabet of the codec, or is `=` at
+        // the end, so the first rule that is broken is the length rule.
+        let own = if codec.encode([0xfb]).unwrap().starts_with('-') {
+            ["-", "_", "Zm9v-"]
+        } else {
+            ["+", "/", "Zm9v+"]
+        };
+        for text in ["Z", "Zm9vY", "Zm9vYmFyZ", "=", "Zm9v="]
+            .into_iter()
+            .chain(own)
+        {
             assert_eq!(code_of(codec, text), codes::BASE64_INVALID_LENGTH);
             let lenient = codec.ignore_whitespace(true);
             assert_eq!(code_of(lenient, text), codes::BASE64_INVALID_LENGTH);
@@ -136,6 +146,12 @@ fn one_more_than_a_multiple_of_four_is_an_invalid_length() {
             let spaced = format!(" {text}\r\n");
             assert_eq!(code_of(lenient, spaced), codes::BASE64_INVALID_LENGTH);
         }
+        // A bad length and a bad character: the character is reported,
+        // as the order of checks says (B10).
+        assert_invalid_char(codec, "!", 0);
+        assert_invalid_char(codec, "Zm9v!", 4);
+        assert_invalid_char(codec, "Zm9vYmFy\n", 8);
+        assert_invalid_char(codec.ignore_whitespace(true), " Zm9v!\r\n", 5);
     }
 }
 
@@ -159,8 +175,10 @@ fn missing_and_forbidden_padding() {
 #[test]
 fn wrong_padding_counts() {
     // B6
-    // (text, the code with `Required`.) The length rule comes first, so
-    // a text of 4k + 1 characters is an invalid length whatever it holds.
+    // (text, the code with `Required`.) Every character here is in the
+    // alphabet or is `=` at the end, so the character rule is passed.
+    // The length rule comes before the padding rule, so a text of 4k + 1
+    // characters is an invalid length whatever its padding is.
     let cases = [
         ("Zg=", codes::BASE64_INVALID_PADDING),
         ("Zg===", codes::BASE64_INVALID_LENGTH),
@@ -313,13 +331,14 @@ fn the_other_alphabet_is_refused() {
 #[test]
 fn white_space_is_refused_unless_asked_for() {
     // B10
-    // By default white space is an error. Which one follows from the
-    // order of checks: the length rule comes first, so a text of 4k + 1
-    // bytes is an invalid length; any other is an invalid character.
-    for codec in PRESETS {
-        assert_eq!(code_of(codec, "Zm9v\n"), codes::BASE64_INVALID_LENGTH);
-        assert_eq!(code_of(codec, " Zm9v"), codes::BASE64_INVALID_LENGTH);
-        assert_eq!(code_of(codec, "Zm 9v"), codes::BASE64_INVALID_LENGTH);
+    // Changed by the ruling on the order of checks: by default white
+    // space is an invalid character with its position, whatever the
+    // length of the text is. The character rule comes before the length
+    // rule.
+    for codec in all_padding_modes() {
+        assert_invalid_char(codec, "Zm9v\n", 4);
+        assert_invalid_char(codec, " Zm9v", 0);
+        assert_invalid_char(codec, "Zm 9v", 2);
         assert_invalid_char(codec, "Zm9v\r\n", 4);
         assert_invalid_char(codec, "Zm9v\n\n", 4);
         assert_invalid_char(codec, "  Zm9v", 0);
@@ -347,8 +366,9 @@ fn white_space_is_refused_unless_asked_for() {
     assert_eq!(lenient.decode(" ").unwrap(), b"");
     assert_eq!(lenient.decode(" \t\r\n\n\n").unwrap(), b"");
 
-    // Nothing else is skipped. (Each text has a length that passes the
-    // length rule after the white space is taken out.)
+    // Nothing else is skipped, whatever the length is.
+    assert_invalid_char(lenient, "Zm9v\x0b", 4);
+    assert_invalid_char(lenient, "Zm9v\x0c", 4);
     assert_invalid_char(lenient, "Zm9\x0b\n", 3);
     assert_invalid_char(lenient, "Zm9\x0c\n", 3);
     assert_invalid_char(lenient, "Zm9v\u{a0}", 4);
@@ -760,4 +780,136 @@ fn presets_and_options_are_const_values() {
         }
     }
     assert!(format!("{STANDARD:?}").starts_with("Base64"));
+}
+
+/// For each pair of rules: a text that breaks both, the code of the
+/// rule that comes first, a text that breaks only the second, and its
+/// code. All for `STANDARD` (padding required).
+const TWO_RULES: [(&str, &str, &str, &str, &str); 6] = [
+    (
+        "character and length",
+        "Zm9v!",
+        codes::BASE64_INVALID_CHAR,
+        "Zm9vY",
+        codes::BASE64_INVALID_LENGTH,
+    ),
+    (
+        "character and padding",
+        "Z!",
+        codes::BASE64_INVALID_CHAR,
+        "Zg",
+        codes::BASE64_INVALID_PADDING,
+    ),
+    (
+        "character and bits",
+        "!h==",
+        codes::BASE64_INVALID_CHAR,
+        "Zh==",
+        codes::BASE64_TRAILING_BITS,
+    ),
+    (
+        "length and padding",
+        "Zg===",
+        codes::BASE64_INVALID_LENGTH,
+        "Zg=",
+        codes::BASE64_INVALID_PADDING,
+    ),
+    (
+        "length and bits",
+        "Zh===",
+        codes::BASE64_INVALID_LENGTH,
+        "Zh==",
+        codes::BASE64_TRAILING_BITS,
+    ),
+    (
+        "padding and bits",
+        "Zh",
+        codes::BASE64_INVALID_PADDING,
+        "Zh==",
+        codes::BASE64_TRAILING_BITS,
+    ),
+];
+
+#[test]
+fn two_rules_broken_at_once() {
+    // B6 and B10: every pair of rules, so that the order (character,
+    // length, padding, bits) is pinned by tests and not only by the
+    // documents.
+    for (pair, both, first, alone, second) in TWO_RULES {
+        assert_eq!(code_of(STANDARD, both), first, "{pair}");
+        assert_eq!(code_of(STANDARD, alone), second, "{pair}");
+        assert_eq!(code_of(URL_SAFE, both), first, "{pair}");
+        assert_eq!(code_of(URL_SAFE, alone), second, "{pair}");
+        // The fifth rule, the room in the buffer of `decode_into`, comes
+        // after all of them: no size of buffer changes the error of bad
+        // text. The buffer is zero afterwards.
+        for (text, code) in [(both, first), (alone, second)] {
+            for size in [0usize, 1, 3, 64] {
+                let mut buf = vec![0xEEu8; size];
+                let error = error_of(STANDARD.decode_into(text.as_bytes(), &mut buf));
+                assert_eq!(error.code(), code, "{pair} {size}");
+                assert_eq!(buf, vec![0u8; size], "{pair} {size}");
+            }
+        }
+    }
+    // Only valid text is told that its buffer is too small.
+    let mut none = [0u8; 0];
+    let error = error_of(STANDARD.decode_into(b"Zg==", &mut none));
+    assert_eq!(error.code(), codes::ENCODING_BUFFER_TOO_SMALL);
+    // A misplaced `=` is a bad character, and so it wins over a bad
+    // length too (B7).
+    assert_invalid_char(STANDARD, "Z=9vY", 1);
+    assert_invalid_char(STANDARD, "Zg==Z", 2);
+}
+
+#[test]
+fn a_padding_rule_set_against_the_encoder() {
+    // Review finding A5: `decode_padding` changes the decoder only. This
+    // pins, for every preset and every rule, whether the codec reads the
+    // text it writes itself.
+    for preset in PRESETS {
+        let pads = preset == STANDARD || preset == URL_SAFE;
+        for padding in PADDINGS {
+            let codec = preset.decode_padding(padding);
+            for len in 0..=9usize {
+                let data = vec![0xA7u8; len];
+                let text = codec.encode(&data).unwrap();
+                // The encoder did not change.
+                assert_eq!(text, preset.encode(&data).unwrap());
+                let text_has_padding = pads && len % 3 != 0;
+                let text_would_need_padding = len % 3 != 0;
+                let reads_own_output = match padding {
+                    Padding::Optional => true,
+                    Padding::Required => pads || !text_would_need_padding,
+                    Padding::Forbidden => !text_has_padding,
+                    _ => unreachable!("a padding rule this test does not know"),
+                };
+                if reads_own_output {
+                    assert_eq!(codec.decode(&text).unwrap(), data, "{codec:?} {len}");
+                } else {
+                    assert_eq!(
+                        code_of(codec, &text),
+                        codes::BASE64_INVALID_PADDING,
+                        "{codec:?} {len}"
+                    );
+                }
+            }
+        }
+    }
+    // The four cases of the documents, by name.
+    let refuses = [
+        STANDARD.decode_padding(Padding::Forbidden),
+        URL_SAFE.decode_padding(Padding::Forbidden),
+        STANDARD_NO_PAD.decode_padding(Padding::Required),
+        URL_SAFE_NO_PAD.decode_padding(Padding::Required),
+    ];
+    for codec in refuses {
+        let text = codec.encode("f").unwrap();
+        assert_eq!(code_of(codec, &text), codes::BASE64_INVALID_PADDING);
+        // `Optional` is the way to read both forms.
+        let both = codec.decode_padding(Padding::Optional);
+        assert_eq!(both.decode(&text).unwrap(), b"f");
+        assert_eq!(both.decode("Zg").unwrap(), b"f");
+        assert_eq!(both.decode("Zg==").unwrap(), b"f");
+    }
 }

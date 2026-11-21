@@ -4,67 +4,91 @@
 
 //! Base32 text: RFC 4648 base32 and base32hex, and Crockford's alphabet.
 //!
-//! ```
-//! use xbase::base32;
+//! **[`CROCKFORD`] reads more than one spelling.** It reads as
+//! Crockford's text says, because that alphabet was made for people:
+//! both cases, `I` and `L` as 1, and `O` as 0. Two different texts can
+//! give the same bytes there. Compare decoded bytes, never text, or use
+//! [`CROCKFORD_STRICT`], which reads the 32 upper-case symbols only. The
+//! named options [`Base32::decode_padding`], [`Base32::ignore_case`] and
+//! [`Base32::ignore_whitespace`] do the same to any preset.
 //!
-//! assert_eq!(base32::encode("foobar")?, "MZXW6YTBOI======");
-//! assert_eq!(base32::decode("MZXW6YTBOI======")?, b"foobar");
-//! assert_eq!(base32::CROCKFORD.encode("foobar")?, "CSQPYRK1E8");
-//! # Ok::<(), xbase::Error>(())
-//! ```
+//! # Rules
 //!
-//! # Decoding is canonical
+//! - Decoding is canonical: a preset accepts exactly the text its
+//!   encoder writes. Only the characters of its own alphabet, in upper
+//!   case, padding exactly as the preset says, zero in the unused bits
+//!   of the last character (`"MZ======"` is an error, `"MY======"` is
+//!   `f`), a length that an encoder can produce, and no white space. So
+//!   no two texts decode to the same bytes, and text can be compared or
+//!   signed as it is. The one exception is [`CROCKFORD`], as said above.
+//! - Lenient reading is by name only, with the three options above.
+//!   There is no option to accept non-zero trailing bits or a mixed
+//!   alphabet. Hyphens and check symbols of Crockford's text are not
+//!   supported, and `U` is always an error.
+//! - Errors carry a code and, for a bad character, its byte position in
+//!   the text as given (white space counted) as the attribute
+//!   `position`. They never carry the character or any other part of the
+//!   input.
+//! - [`Base32::decode_into`] sets the whole output buffer to zero on
+//!   every error, a buffer that is too small included, so no
+//!   half-decoded secret stays in it. [`Base32::encode_into`] writes
+//!   nothing into a buffer that is too small.
+//! - Lengths are computed with checked arithmetic
+//!   (`xbase.encoding.too_long`), and memory that is refused is an error
+//!   (`xbase.alloc.failed`), never a crash. Decoding allocates once, and
+//!   never more than five eighths of the size of the text.
 //!
-//! A preset accepts exactly the text its encoder writes: only the
-//! characters of its alphabet, in upper case, with padding exactly as the
-//! preset says, with the unused bits of the last character at zero, and
-//! with a length that an encoder can produce. So each byte string has
-//! one text, and comparing or signing text is safe.
+//! # Order of checks when decoding
 //!
-//! **The one exception is [`CROCKFORD`].** It reads as Crockford's text
-//! says, because that alphabet was made for people: both cases, `I` and
-//! `L` as 1, and `O` as 0. Two different texts can give the same bytes
-//! there. Compare decoded bytes, never text, or use
-//! [`CROCKFORD_STRICT`], which reads the 32 upper-case symbols only.
-//! Hyphens and check symbols are not supported, and `U` is always an
-//! error.
+//! The first rule that the text breaks gives the error. "Characters"
+//! below means the text without the white space that
+//! [`Base32::ignore_whitespace`] skips. The `=` characters at the very
+//! end of the text are the padding; everything before them is data.
+//! With the Crockford alphabet and padding forbidden, as in both
+//! Crockford presets, `=` is not padding at all: it is data, and so a
+//! bad character like any other.
 //!
-//! Lenient reading is by name only: [`Base32::decode_padding`],
-//! [`Base32::ignore_case`] and [`Base32::ignore_whitespace`]. Each of
-//! them lets two texts give the same bytes. No option accepts unused
-//! bits that are not zero, and none mixes alphabets.
+//! 1. The characters. The first data character outside the alphabet,
+//!    lowest position first, is `xbase.base32.invalid_char`. White space
+//!    that is not skipped is such a character, and so is an `=` that has
+//!    anything but `=` after it. So `"MZXW6YQ=\n"` is an `invalid_char`
+//!    at position 8 with a strict preset, not an `invalid_length`.
+//! 2. The length. A number of characters, padding counted, that is 1, 3
+//!    or 6 more than a multiple of eight is
+//!    `xbase.base32.invalid_length`.
+//! 3. The padding: `xbase.base32.invalid_padding` when it is missing,
+//!    too short, too long, or there at all with [`Padding::Forbidden`].
+//! 4. The unused bits of the last data character:
+//!    `xbase.base32.trailing_bits` when they are not zero.
+//! 5. For [`Base32::decode_into`] only, and only for text that passed
+//!    every rule above: the room in the output buffer,
+//!    `xbase.encoding.buffer_too_small`. Bad text is always reported as
+//!    bad text, whatever the size of the buffer is.
 //!
 //! # Errors
 //!
 //! | Code | When |
 //! |---|---|
+//! | `xbase.base32.invalid_char` | A character outside the alphabet, white space that is not skipped, or `=` before the end of the text. Attribute `position`: the byte position in the text as given. |
 //! | `xbase.base32.invalid_length` | The text, counted with its `=` and without skipped white space, has a length modulo 8 of 1, 3 or 6. No base32 text has such a length. |
-//! | `xbase.base32.invalid_char` | A character outside the alphabet, white space that is not allowed, or `=` before the end of the text. Attribute `position`: the byte position in the text as given. |
 //! | `xbase.base32.invalid_padding` | Missing, incomplete, extra or forbidden `=` at the end. |
 //! | `xbase.base32.trailing_bits` | The unused bits of the last character are not zero. |
-//! | `xbase.encoding.buffer_too_small` | An output buffer is too short. Attributes `needed` and `got`. |
+//! | `xbase.encoding.buffer_too_small` | An output buffer is too small. Attributes `needed` and `got`. |
 //! | `xbase.encoding.too_long` | The length of the text does not fit in `usize`. |
 //! | `xbase.alloc.failed` | Memory was refused. |
 //!
-//! An error never carries the bad character or any other input.
-//!
-//! The checks run in a fixed order, and the first that fails gives the
-//! error: the length rule; for [`Base32::decode_into`], the size of the
-//! buffer; the first bad character, lowest position first; the padding;
-//! the unused bits.
-//!
-//! With the Crockford alphabet and padding forbidden, as in both
-//! Crockford presets, `=` is not padding at all: it is a bad character
-//! like any other.
-//!
 //! # Constant time
 //!
-//! The encoder and the decoder map characters by arithmetic on ranges,
-//! with no table indexed by the data and no branch on a data value. The
-//! decoder does not stop at the first bad character: it folds a flag
-//! over the whole text and looks at it once at the end. Only then, when
-//! the text is already known to be bad, a second plain pass finds the
-//! position for the error.
+//! There is one implementation, and it is the careful one. A character
+//! is mapped to its value, and a value to its character, by arithmetic
+//! on ranges, with no table indexed by the data and no branch on the
+//! data. The decoder does not stop at the first bad character: it folds
+//! a "bad" flag over the whole text and looks at it once at the end.
+//! Only then, on the failure path, a second plain pass finds the
+//! position for the error. What is public and may change the timing:
+//! lengths, the padding count, where white space sits when
+//! [`Base32::ignore_whitespace`] is on, and whether the input was valid
+//! at all.
 //!
 //! Written so that, for input of a given length, the same instructions
 //! run whatever the bytes are. Checked for correctness against a plain
@@ -74,13 +98,32 @@
 //! documentation, only a hint. Treat it as careful best effort, not as a
 //! proof.
 //!
-//! What is public and may change timing: lengths, the number of `=`,
-//! where white space sits when [`Base32::ignore_whitespace`] is on, and
-//! whether the text was valid at all.
+//! # Examples
+//!
+//! ```
+//! use xbase::base32;
+//!
+//! assert_eq!(base32::encode("foobar")?, "MZXW6YTBOI======");
+//! assert_eq!(base32::decode("MZXW6YTBOI======")?, b"foobar");
+//! assert_eq!(base32::CROCKFORD.encode("foobar")?, "CSQPYRK1E8");
+//!
+//! // Strict by default:
+//! assert!(base32::decode("MZ======").is_err()); // non-zero trailing bits
+//! assert!(base32::decode("MY").is_err()); // missing padding
+//! assert!(base32::decode("my======").is_err()); // lower case
+//!
+//! // Lenient by name:
+//! let typed = base32::STANDARD.ignore_case(true).ignore_whitespace(true);
+//! assert_eq!(typed.decode("mzxw 6ytb oi== ====")?, b"foobar");
+//! # Ok::<(), xbase::Error>(())
+//! ```
 
-use crate::error::{Error, ErrorKind, Result, codes};
-use crate::util::alloc::{string_with_capacity, vec_with_capacity};
+use crate::error::{Error, Result, codes};
+use crate::util::alloc::string_with_capacity;
 use crate::util::alphabet::mask_in_range;
+use crate::util::codec::{
+    decode_to_vec, encode_room, finish_decode_into, is_whitespace, too_long, written_text,
+};
 use crate::util::internal;
 
 pub use crate::padding::Padding;
@@ -177,6 +220,11 @@ pub struct Base32 {
 
 /// `A-Z 2-7`, padded, upper case only. The base32 of RFC 4648.
 ///
+/// The padding rule of the decoder can be changed with
+/// [`Base32::decode_padding`]. With [`Padding::Forbidden`] this codec
+/// then refuses the padded text it writes itself; with
+/// [`Padding::Optional`] it reads both forms.
+///
 /// # Examples
 ///
 /// ```
@@ -198,6 +246,11 @@ pub const STANDARD: Base32 = Base32 {
 };
 
 /// `A-Z 2-7`, no padding, upper case only.
+///
+/// The padding rule of the decoder can be changed with
+/// [`Base32::decode_padding`]. With [`Padding::Required`] this codec
+/// then refuses the unpadded text it writes itself; with
+/// [`Padding::Optional`] it reads both forms.
 ///
 /// # Examples
 ///
@@ -221,6 +274,11 @@ pub const STANDARD_NO_PAD: Base32 = Base32 {
 /// `0-9 A-V` ("base32hex"), padded, upper case only. Text in this
 /// alphabet sorts in the same order as the bytes.
 ///
+/// The padding rule of the decoder can be changed with
+/// [`Base32::decode_padding`]. With [`Padding::Forbidden`] this codec
+/// then refuses the padded text it writes itself; with
+/// [`Padding::Optional`] it reads both forms.
+///
 /// # Examples
 ///
 /// ```
@@ -241,6 +299,11 @@ pub const HEX: Base32 = Base32 {
 };
 
 /// `0-9 A-V` ("base32hex"), no padding, upper case only.
+///
+/// The padding rule of the decoder can be changed with
+/// [`Base32::decode_padding`]. With [`Padding::Required`] this codec
+/// then refuses the unpadded text it writes itself; with
+/// [`Padding::Optional`] it reads both forms.
 ///
 /// # Examples
 ///
@@ -268,6 +331,11 @@ pub const HEX_NO_PAD: Base32 = Base32 {
 /// decoded bytes, never text, or use [`CROCKFORD_STRICT`]. Hyphens and
 /// check symbols are not read, and `U` is always an error.
 ///
+/// The padding rule of the decoder can be changed with
+/// [`Base32::decode_padding`]. With [`Padding::Required`] this codec
+/// then refuses the unpadded text it writes itself; with
+/// [`Padding::Optional`] it reads both forms.
+///
 /// # Examples
 ///
 /// ```
@@ -292,6 +360,11 @@ pub const CROCKFORD: Base32 = Base32 {
 /// Crockford's alphabet; no padding. Reads the 32 upper-case symbols
 /// only, so each byte string has exactly one text.
 ///
+/// The padding rule of the decoder can be changed with
+/// [`Base32::decode_padding`]. With [`Padding::Required`] this codec
+/// then refuses the unpadded text it writes itself; with
+/// [`Padding::Optional`] it reads both forms.
+///
 /// # Examples
 ///
 /// ```
@@ -312,22 +385,19 @@ pub const CROCKFORD_STRICT: Base32 = Base32 {
     read_look_alikes: false,
 };
 
-/// What the decoder learned about a text from its length and its `=`,
-/// before any other character is looked at. All of it is public.
+/// The public facts about a text, found before any other character is
+/// looked at: lengths and the padding count.
 #[derive(Debug, Clone, Copy)]
 struct Layout {
+    /// All characters: the text without skipped white space.
+    length: usize,
+    /// The `=` characters at the end, where they are read as padding.
+    padding: usize,
     /// Characters that must be symbols: everything but skipped white
-    /// space and the `=` at the end.
+    /// space and the padding.
     symbols: usize,
-    /// The size of the decoded bytes.
+    /// The bytes the symbols hold.
     needed: usize,
-    /// Whether the `=` at the end are what the padding rule asks for.
-    padding_ok: bool,
-}
-
-/// Space, tab, CR or LF: the white space `ignore_whitespace` skips.
-const fn is_whitespace(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
 
 /// How many symbols hold a last group of 1 to 4 bytes; 8 for a full
@@ -384,24 +454,8 @@ fn symbol_char(spans: &[Span], value: u8) -> u8 {
     character
 }
 
-/// `xbase.encoding.too_long`.
-fn too_long() -> Error {
-    Error::new(
-        ErrorKind::LimitExceeded,
-        codes::ENCODING_TOO_LONG,
-        "the base32 text would be longer than a length can say",
-    )
-}
-
-/// `xbase.encoding.buffer_too_small`.
-fn buffer_too_small(needed: usize, got: usize) -> Error {
-    Error::invalid_argument(
-        codes::ENCODING_BUFFER_TOO_SMALL,
-        "the output buffer is too small",
-    )
-    .with_attr("needed", needed)
-    .with_attr("got", got)
-}
+/// The message of the error for a state the encoder cannot reach.
+const NOT_ASCII: &str = "base32: the encoder wrote a byte that is not ASCII";
 
 /// `xbase.base32.invalid_length`.
 fn invalid_length() -> Error {
@@ -449,6 +503,23 @@ impl Base32 {
     /// called on one of them with another rule, `=` at the end is read
     /// as padding, as for the other alphabets.
     ///
+    /// **This can make a codec that refuses its own output.** Only the
+    /// decoder changes, so the rule and the encoder can disagree:
+    ///
+    /// | Preset | `Required` | `Forbidden` | `Optional` |
+    /// |---|---|---|---|
+    /// | [`STANDARD`], [`HEX`] (write padding) | the preset itself | **refuses its own output** when the text has padding | reads its own output, and text without padding |
+    /// | [`STANDARD_NO_PAD`], [`HEX_NO_PAD`], [`CROCKFORD`], [`CROCKFORD_STRICT`] (write none) | **refuses its own output** when the text would need padding | the preset itself | reads its own output, and text with padding |
+    ///
+    /// "When the text has padding" is every length of data that is not a
+    /// multiple of five. The two combinations in bold are of no use for
+    /// a round trip: such a codec fails with
+    /// `xbase.base32.invalid_padding` on text it wrote itself. They are
+    /// allowed because they have one honest use, a decoder for text from
+    /// elsewhere that is stricter than the encoder beside it. They are
+    /// not a danger to data: the decoder refuses, it never reads
+    /// wrongly. Use [`Padding::Optional`] when both forms must be read.
+    ///
     /// # Examples
     ///
     /// ```
@@ -459,6 +530,11 @@ impl Base32 {
     /// assert_eq!(lenient.decode("MY======")?, b"f");
     /// assert!(lenient.decode("MY===").is_err()); // never a part of it
     /// assert_eq!(lenient.encode("f")?, "MY======"); // encoding is the same
+    ///
+    /// // A codec that refuses what it writes:
+    /// let odd = STANDARD.decode_padding(Padding::Forbidden);
+    /// let text = odd.encode("f")?;
+    /// assert!(odd.decode(&text).unwrap_err().has_code("xbase.base32.invalid_padding"));
     /// # Ok::<(), xbase::Error>(())
     /// ```
     #[must_use]
@@ -566,15 +642,10 @@ impl Base32 {
 
     /// Encodes into `out` and returns the written part as text.
     ///
-    /// Nothing is allocated. Only the first
-    /// [`encoded_len`](Base32::encoded_len) bytes of `out` are written.
-    ///
-    /// # Errors
-    ///
-    /// `xbase.encoding.buffer_too_small`, with the attributes `needed`
-    /// and `got`, when `out` is too short; nothing is written then.
-    /// `xbase.encoding.too_long` when the length of the text does not
-    /// fit in `usize`.
+    /// Nothing is allocated. A buffer that is too small is an error
+    /// (`xbase.encoding.buffer_too_small`, with the attributes `needed`
+    /// and `got`) and nothing is written: the buffer stays as it was. A
+    /// larger buffer is fine: only its first part is written.
     ///
     /// # Examples
     ///
@@ -585,25 +656,21 @@ impl Base32 {
     /// let text: &str = CROCKFORD.encode_into(b"foobar", &mut buf)?;
     /// assert_eq!(text, "CSQPYRK1E8");
     ///
-    /// let mut small = [0u8; 9];
+    /// let mut small = [0x2Eu8; 9];
     /// let error = CROCKFORD.encode_into(b"foobar", &mut small).unwrap_err();
     /// assert!(error.has_code("xbase.encoding.buffer_too_small"));
-    /// assert_eq!(small, [0u8; 9]);
+    /// assert_eq!(small, [0x2E; 9]);
     /// # Ok::<(), xbase::Error>(())
     /// ```
     pub fn encode_into<'a>(&self, data: &[u8], out: &'a mut [u8]) -> Result<&'a str> {
-        let needed = self.encoded_len(data.len())?;
-        let got = out.len();
-        let Some(part) = out.get_mut(..needed) else {
-            return Err(buffer_too_small(needed, got));
-        };
-        let mut slots = part.iter_mut();
+        let room = encode_room(out, self.encoded_len(data.len())?)?;
+        let mut slots = room.iter_mut();
         self.encode_with(data, |character| {
             if let Some(slot) = slots.next() {
                 *slot = character;
             }
         });
-        std::str::from_utf8(part).map_err(|_| internal("base32 text was not ASCII"))
+        written_text(room, NOT_ASCII)
     }
 
     /// The length of the text for `data_len` bytes.
@@ -644,16 +711,11 @@ impl Base32 {
 
     /// Decodes base32 text into bytes.
     ///
-    /// Memory is asked for once, for exactly the bytes, which is never
-    /// more than five eighths of the text.
-    ///
-    /// # Errors
-    ///
-    /// `xbase.base32.invalid_length`, `xbase.base32.invalid_char` (with
-    /// the attribute `position`), `xbase.base32.invalid_padding` and
-    /// `xbase.base32.trailing_bits`, checked in this order; see the
-    /// [module text](self#errors). `xbase.alloc.failed` when memory is
-    /// refused.
+    /// The text is any bytes: a `&str`, a `String`, a `&[u8]`. Text that
+    /// is not valid UTF-8 is a plain `xbase.base32.invalid_char`. The
+    /// order of the checks is in the [module
+    /// documentation](self#order-of-checks-when-decoding): a bad
+    /// character is reported before a bad length.
     ///
     /// # Examples
     ///
@@ -668,41 +730,45 @@ impl Base32 {
     /// assert!(error.has_code("xbase.base32.invalid_char"));
     /// assert_eq!(error.position(), Some(7));
     ///
+    /// let error = STANDARD.decode("MZXW6YTBM").unwrap_err();
+    /// assert!(error.has_code("xbase.base32.invalid_length"));
+    ///
+    /// let error = STANDARD.decode("MY").unwrap_err();
+    /// assert!(error.has_code("xbase.base32.invalid_padding"));
+    ///
     /// // `MZ` has bits that an encoder never sets: only `MY` gives `f`.
     /// let error = STANDARD.decode("MZ======").unwrap_err();
     /// assert!(error.has_code("xbase.base32.trailing_bits"));
+    ///
+    /// // A bad character comes before the length rule.
+    /// let error = STANDARD.decode("MZXW6YTB\n").unwrap_err();
+    /// assert!(error.has_code("xbase.base32.invalid_char"));
+    /// assert_eq!(error.position(), Some(8));
     /// # Ok::<(), xbase::Error>(())
     /// ```
     pub fn decode(&self, text: impl AsRef<[u8]>) -> Result<Vec<u8>> {
         let text = text.as_ref();
-        let layout = self.layout(text)?;
-        // Text with bad padding fails before any byte is made: no memory
-        // is needed for it.
-        let size = if layout.padding_ok { layout.needed } else { 0 };
-        let mut out = vec_with_capacity(size)?;
-        out.resize(size, 0);
-        match self.decode_checked(text, layout, &mut out) {
-            Ok(()) => Ok(out),
-            Err(error) => {
-                out.fill(0);
-                Err(error)
-            }
-        }
+        let layout = self.layout(text);
+        // Text with a bad length or bad padding is refused whatever its
+        // characters are, so no memory is asked for it. It is still
+        // read, for the first rule of the order.
+        let size = match self.layout_error(&layout) {
+            None => layout.needed,
+            Some(_) => 0,
+        };
+        decode_to_vec(size, |buf| self.decode_text(text, &layout, buf))
     }
 
     /// Decodes into `out` and returns the written part.
     ///
-    /// Nothing is allocated. The buffer must hold the decoded bytes of
-    /// this text; [`decoded_len_max`](Base32::decoded_len_max) of the
-    /// length of the text is always enough. On success the rest of `out`
-    /// is left as it was.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Base32::decode`], and
-    /// `xbase.encoding.buffer_too_small`, with the attributes `needed`
-    /// and `got`, when `out` is too short. On any error the whole of
-    /// `out` is set to zero, so that no half-decoded secret stays in it.
+    /// Nothing is allocated. The buffer must hold the bytes of this
+    /// text; [`Base32::decoded_len_max`] is always enough. A larger
+    /// buffer is fine: only its first part is written. **On every error
+    /// the whole of `out` is set to zero**, also when the error is a
+    /// buffer that is too small (`xbase.encoding.buffer_too_small`, with
+    /// the attributes `needed` and `got`). That error is given only for
+    /// valid text; bad text is reported as bad text, whatever the size
+    /// of the buffer is.
     ///
     /// # Examples
     ///
@@ -716,22 +782,17 @@ impl Base32 {
     /// let mut buf = [0xAAu8; 8];
     /// assert!(STANDARD.decode_into(b"MZXW6==!", &mut buf).is_err());
     /// assert_eq!(buf, [0u8; 8]);
+    ///
+    /// let mut small = [0xAAu8; 2];
+    /// let error = STANDARD.decode_into(b"MZXW6===", &mut small).unwrap_err();
+    /// assert!(error.has_code("xbase.encoding.buffer_too_small"));
+    /// assert_eq!(small, [0u8; 2]);
     /// # Ok::<(), xbase::Error>(())
     /// ```
     pub fn decode_into<'a>(&self, text: &[u8], out: &'a mut [u8]) -> Result<&'a [u8]> {
-        match self.decode_to(text, out) {
-            Ok(written) if written <= out.len() => out
-                .get(..written)
-                .ok_or_else(|| internal("base32 lost its output buffer")),
-            Ok(_) => {
-                out.fill(0);
-                Err(internal("base32 wrote past its own buffer check"))
-            }
-            Err(error) => {
-                out.fill(0);
-                Err(error)
-            }
-        }
+        let layout = self.layout(text);
+        let result = self.decode_text(text, &layout, out).map(|()| layout.needed);
+        finish_decode_into(out, result)
     }
 
     /// Enough room for the bytes of any valid text of `text_len`
@@ -808,17 +869,14 @@ impl Base32 {
         }
     }
 
-    /// The length rule, and what the length and the `=` at the end say.
-    /// Looks at no symbol.
-    fn layout(&self, text: &[u8]) -> Result<Layout> {
+    /// Finds the public facts about `text`. Only white space and the
+    /// `=` characters at the end are looked at, and no rule is applied.
+    fn layout(&self, text: &[u8]) -> Layout {
         let length = if self.ignore_whitespace {
             text.iter().filter(|byte| !is_whitespace(**byte)).count()
         } else {
             text.len()
         };
-        if matches!(length % 8, 1 | 3 | 6) {
-            return Err(invalid_length());
-        }
         let mut padding = 0usize;
         if self.reads_padding() {
             padding = text
@@ -829,52 +887,52 @@ impl Base32 {
                 .count();
         }
         let symbols = length.saturating_sub(padding);
-        let rest = symbols % 8;
-        let padding_ok = if padding == 0 {
+        Layout {
+            length,
+            padding,
+            symbols,
+            needed: bytes_for(symbols),
+        }
+    }
+
+    /// The two rules that need only the public facts, in their order:
+    /// the length, then the padding. `None` when both hold.
+    fn layout_error(&self, layout: &Layout) -> Option<Error> {
+        if matches!(layout.length % 8, 1 | 3 | 6) {
+            return Some(invalid_length());
+        }
+        let rest = layout.symbols % 8;
+        let padding_ok = if layout.padding == 0 {
             // With no `=`, the length rule has already left only the
             // lengths an encoder writes.
             rest == 0 || self.decode_padding != Padding::Required
         } else {
             self.decode_padding != Padding::Forbidden
                 && matches!(rest, 2 | 4 | 5 | 7)
-                && rest.checked_add(padding) == Some(8)
+                && rest.checked_add(layout.padding) == Some(8)
         };
-        Ok(Layout {
-            symbols,
-            needed: bytes_for(symbols),
-            padding_ok,
-        })
-    }
-
-    /// `decode_into` without the zeroing: checks the buffer, decodes,
-    /// and returns how many bytes were written.
-    fn decode_to(&self, text: &[u8], out: &mut [u8]) -> Result<usize> {
-        let layout = self.layout(text)?;
-        let got = out.len();
-        let Some(part) = out.get_mut(..layout.needed) else {
-            return Err(buffer_too_small(layout.needed, got));
-        };
-        self.decode_checked(text, layout, part)?;
-        Ok(layout.needed)
-    }
-
-    /// Everything after the length rule. `out` has room for
-    /// `layout.needed` bytes, or `layout.padding_ok` is false.
-    fn decode_checked(&self, text: &[u8], layout: Layout, out: &mut [u8]) -> Result<()> {
-        if !layout.padding_ok {
-            // The text is bad whatever its symbols are. A bad character
-            // is still reported first, as the order of checks says.
-            return Err(match self.first_bad_char(text, layout.symbols) {
-                Some(position) => invalid_char(position),
-                None => invalid_padding(),
-            });
+        if padding_ok {
+            None
+        } else {
+            Some(invalid_padding())
         }
+    }
+
+    /// The rules for text, in their order: characters, the length, the
+    /// padding, the unused bits. `out` gets the bytes for as long as it
+    /// has room; a buffer that is too small is the business of the
+    /// caller, after this. On an error `out` holds partial data: the
+    /// caller sets it to zero.
+    fn decode_text(&self, text: &[u8], layout: &Layout, out: &mut [u8]) -> Result<()> {
         let (unknown, unused) = self.decode_pass(text, layout.symbols, out);
         if unknown != 0 {
             return Err(match self.first_bad_char(text, layout.symbols) {
                 Some(position) => invalid_char(position),
-                None => internal("base32 lost the position of a bad character"),
+                None => internal("base32: the two passes of the decoder disagree"),
             });
+        }
+        if let Some(error) = self.layout_error(layout) {
+            return Err(error);
         }
         if unused != 0 {
             return Err(trailing_bits());
@@ -882,10 +940,13 @@ impl Base32 {
         Ok(())
     }
 
-    /// Decodes the first `symbols` symbols of `text` into `out`, with no
-    /// early exit. Returns two flags, each zero when all is well: a
-    /// character was not a symbol; the unused bits of the last symbol
-    /// were not zero.
+    /// Reads the first `symbols` symbols of `text`, however many there
+    /// are, and writes their bytes into `out` for as long as `out` has
+    /// room. No early exit, and no branch on a character. Returns two
+    /// flags, each zero when all is well: a character was not a symbol;
+    /// the unused bits of the last symbol were not zero. A last group of
+    /// 1, 3 or 6 symbols, which no encoder writes, is read like any
+    /// other; the length rule or the padding rule refuses such text.
     fn decode_pass(&self, text: &[u8], symbols: usize, out: &mut [u8]) -> (u8, u8) {
         let spans = self.alphabet.spans();
         let extra = self.extra_spans();

@@ -102,21 +102,39 @@ fn all_256_byte_values_round_trip() {
 #[test]
 fn odd_length_is_an_error() {
     // H4
-    for text in ["0", "abc", "00000", "g", "zzz"] {
+    // Every character is a digit of every preset, so the only rule that
+    // is broken is the length rule.
+    for text in ["0", "123", "00000", "9", "0123456"] {
         assert_odd_length(&error_of(hex::decode(text)));
         for preset in PRESETS {
             assert_odd_length(&error_of(preset.decode(text)));
         }
     }
+    assert_odd_length(&error_of(hex::decode("abc")));
+    assert_odd_length(&error_of(LOWER.decode("abc")));
+    assert_odd_length(&error_of(UPPER.decode("ABC")));
+    // Odd length and a bad character: the character is reported, as the
+    // order of checks says (H5).
+    assert_invalid_char(&error_of(hex::decode("g")), 0);
+    assert_invalid_char(&error_of(hex::decode("zzz")), 0);
+    assert_invalid_char(&error_of(UPPER.decode("abc")), 0);
+    assert_invalid_char(&error_of(LOWER.decode("abC")), 2);
 }
 
 #[test]
-fn bad_character_positions_and_the_length_rule_first() {
+fn bad_character_positions_and_the_character_rule_first() {
     // H5
+    // Changed by the ruling on the order of checks: a bad character is
+    // reported before an odd length.
     assert_invalid_char(&error_of(hex::decode("zz")), 0);
     assert_invalid_char(&error_of(hex::decode("0g")), 1);
-    // Five bytes: the length rule comes first.
-    assert_odd_length(&error_of(hex::decode("00 00")));
+    // Five bytes: the character rule comes first, so this is the space
+    // and not the length.
+    assert_invalid_char(&error_of(hex::decode("00 00")), 2);
+    assert_invalid_char(&error_of(hex::decode("abc\n")), 3);
+    // The last character of text of odd length is looked at as well.
+    assert_invalid_char(&error_of(hex::decode("0000g")), 4);
+    assert_invalid_char(&error_of(hex::decode("0000\n")), 4);
     // Six bytes: the first of the two spaces.
     assert_invalid_char(&error_of(hex::decode("00  00")), 2);
     // The lowest position wins when there are several.
@@ -148,9 +166,11 @@ fn no_prefix() {
 #[test]
 fn non_ascii_input() {
     // H8
-    // Three bytes as UTF-8: odd.
+    // Three bytes as UTF-8. Odd, but the bad character is reported
+    // first (changed by the ruling on the order of checks).
     assert_eq!("é0".len(), 3);
-    assert_odd_length(&error_of(hex::decode("é0")));
+    assert_invalid_char(&error_of(hex::decode("é0")), 0);
+    assert_invalid_char(&error_of(hex::decode("0é")), 1);
     // Four bytes.
     assert_eq!("éé".len(), 4);
     assert_invalid_char(&error_of(hex::decode("éé")), 0);
@@ -325,7 +345,9 @@ fn control_characters_and_white_space_are_invalid() {
     }
     assert_invalid_char(&error_of(hex::decode("00\r\n")), 2);
     assert_invalid_char(&error_of(hex::decode(" 000")), 0);
-    assert_odd_length(&error_of(hex::decode("00\n")));
+    // Also where the length is odd.
+    assert_invalid_char(&error_of(hex::decode("00\n")), 2);
+    assert_invalid_char(&error_of(hex::decode("\n")), 0);
 }
 
 #[test]
@@ -387,4 +409,84 @@ fn presets_are_values() {
     assert!(format!("{LOWER:?}").starts_with("Hex"));
     const IN_A_CONST: Hex = UPPER;
     assert_eq!(IN_A_CONST.encode([0xab]).unwrap(), "AB");
+}
+
+#[test]
+fn two_rules_broken_at_once() {
+    // H5: hex has two rules for text, the characters and the length, and
+    // the characters come first. The room in the buffer of `decode_into`
+    // comes after both.
+    for preset in PRESETS {
+        // Both rules broken: the character, at each place.
+        assert_invalid_char(&error_of(preset.decode("g00")), 0);
+        assert_invalid_char(&error_of(preset.decode("0g0")), 1);
+        assert_invalid_char(&error_of(preset.decode("00g")), 2);
+        // Only the second.
+        assert_odd_length(&error_of(preset.decode("000")));
+        // No size of buffer changes the error of bad text, and the
+        // buffer is zero afterwards.
+        for size in [0usize, 1, 2, 64] {
+            let mut buf = vec![0xEEu8; size];
+            assert_invalid_char(&error_of(preset.decode_into(b"0000g", &mut buf)), 4);
+            assert_eq!(buf, vec![0u8; size]);
+            let mut buf = vec![0xEEu8; size];
+            assert_invalid_char(&error_of(preset.decode_into(b"000g", &mut buf)), 3);
+            assert_eq!(buf, vec![0u8; size]);
+            let mut buf = vec![0xEEu8; size];
+            assert_odd_length(&error_of(preset.decode_into(b"00000", &mut buf)));
+            assert_eq!(buf, vec![0u8; size]);
+        }
+        // Only valid text is told that its buffer is too small.
+        let mut small = [0xEEu8; 1];
+        let error = error_of(preset.decode_into(b"0000", &mut small));
+        assert_eq!(error.code(), codes::ENCODING_BUFFER_TOO_SMALL);
+        assert_eq!(small, [0u8; 1]);
+    }
+}
+
+#[test]
+fn the_debug_form_of_display_holds_no_data() {
+    // Review finding A2: `{:?}` of what `hex::display` gives must not
+    // print the bytes, in hex or in any other form. It prints how many
+    // there are, in one fixed shape.
+    let secret = b"SECRET";
+    let shown = hex::display(secret);
+    assert_eq!(format!("{shown:?}"), "Display { len: 6 }");
+    assert_eq!(format!("{shown:#?}"), "Display {\n    len: 6,\n}");
+    assert_eq!(format!("{:?}", hex::display(&[])), "Display { len: 0 }");
+    // `{}` is unchanged.
+    assert_eq!(format!("{shown}"), "534543524554");
+
+    // Through a struct that derives `Debug`, and for any bytes.
+    #[derive(Debug)]
+    struct Holder<'a> {
+        key: hex::Display<'a>,
+    }
+    let mut rng = Rng::new(common::DEFAULT_SEED ^ 31);
+    for _ in 0..200 {
+        let data = rng.byte_string();
+        let holder = Holder {
+            key: hex::display(&data),
+        };
+        let debug = format!("{holder:?} {holder:#?} {:?}", holder.key);
+        let expected = format!("Display {{ len: {} }}", data.len());
+        assert!(debug.contains(&expected), "{debug}");
+        assert_eq!(
+            debug
+                .split_whitespace()
+                .filter(|word| word.len() > 8)
+                .count(),
+            0,
+            "{debug}"
+        );
+        // Neither the decimal list of the derived form nor the hex.
+        if data.len() >= 4 {
+            assert!(!debug.contains(&hex::encode(&data).unwrap()), "{debug}");
+            assert!(!debug.contains(&format!("{:?}", &data[..4])), "{debug}");
+            assert!(!debug.contains(", "), "{debug}");
+        }
+    }
+    // Still a copy type.
+    let copy = shown;
+    assert_eq!(copy.to_string(), shown.to_string());
 }

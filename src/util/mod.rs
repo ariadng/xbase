@@ -11,6 +11,7 @@ pub(crate) mod alloc;
 pub(crate) mod alphabet;
 pub(crate) mod civil;
 pub(crate) mod clock;
+pub(crate) mod codec;
 pub(crate) mod escape;
 
 /// The body of a function that is not written yet:

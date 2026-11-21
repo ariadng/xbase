@@ -22,16 +22,25 @@ mod with_a_source {
     #[test]
     fn empty_requests_succeed_and_check_the_source() {
         // R1
-        // The catalogue says the source is not touched for an empty
-        // request. The ruling for this package is the other way round:
-        // the source is checked for every length, so that `Ok` never
-        // depends on the length. With a working source both give `Ok`;
-        // the difference is tested with broken sources in
-        // `src/random/os_unix.rs`.
+        // Changed by a ruling: the catalogue said the source is not
+        // touched for an empty request. The rule now is the other way
+        // round: the source is opened and checked for every length, so
+        // that `Ok` never depends on the length. With a working source
+        // both give `Ok`; the difference is tested with broken sources
+        // in `src/random/os_unix.rs` and, for platforms without a
+        // source, in `src/random/os_unsupported.rs` (R27).
         random::fill(&mut []).unwrap();
         assert_eq!(random::bytes(0).unwrap(), Vec::<u8>::new());
         assert_eq!(random::array::<0>().unwrap(), [0u8; 0]);
         random::ready().unwrap();
+        // The other calls that need no random bit.
+        let mut one = [7u8];
+        random::shuffle(&mut one).unwrap();
+        assert_eq!(one, [7]);
+        random::shuffle::<u8>(&mut []).unwrap();
+        assert_eq!(random::choose::<u8>(&[]).unwrap(), None);
+        assert_eq!(random::below(1).unwrap(), 0);
+        assert_eq!(random::between(9, 9).unwrap(), 9);
     }
 
     #[test]

@@ -1057,3 +1057,448 @@ fn length_functions_match_real_lengths_for_small_sizes() {
         }
     }
 }
+
+// ---------------------------------------------------------------------
+// Property 5: every option set gives the verdict of a plain reference
+// decoder, down to the code and the position. The reference applies the
+// rules in the order of the documents: first bad character, length,
+// padding, unused bits. (Review of wave 1: the option matrix, and the
+// order of checks pinned by tests.)
+// ---------------------------------------------------------------------
+
+/// What a decoder says about a text: the bytes, or the code of the
+/// error and the position it carries.
+type Verdict = Result<Vec<u8>, (&'static str, Option<u64>)>;
+
+fn verdict_of(result: xbase::Result<Vec<u8>>) -> Verdict {
+    result.map_err(|error| {
+        let code = BASE64_DECODE_CODES
+            .iter()
+            .chain(&HEX_DECODE_CODES)
+            .find(|&&code| code == error.code())
+            .unwrap_or_else(|| panic!("a code no decoder may give: {error:?}"));
+        (*code, error.position())
+    })
+}
+
+fn reference_base64_verdict(
+    alphabet: &[u8; 64],
+    padding: Padding,
+    skip_white_space: bool,
+    text: &[u8],
+) -> Verdict {
+    // The characters that count, each with its place in the text.
+    let chars: Vec<(usize, u8)> = text
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, c)| !(skip_white_space && matches!(c, b' ' | b'\t' | b'\r' | b'\n')))
+        .collect();
+    let pad = chars.iter().rev().take_while(|&&(_, c)| c == b'=').count();
+    let data = &chars[..chars.len() - pad];
+    // 1. The first bad character.
+    let mut values = Vec::new();
+    for &(place, c) in data {
+        match alphabet.iter().position(|&symbol| symbol == c) {
+            Some(value) => values.push(value as u32),
+            None => return Err((codes::BASE64_INVALID_CHAR, Some(place as u64))),
+        }
+    }
+    // 2. The length.
+    if chars.len() % 4 == 1 {
+        return Err((codes::BASE64_INVALID_LENGTH, None));
+    }
+    // 3. The padding.
+    let complete = chars.len() % 4 == 0 && pad < 3 && data.len() % 4 != 1;
+    let padding_ok = match padding {
+        Padding::Required => complete,
+        Padding::Forbidden => pad == 0,
+        Padding::Optional => complete || pad == 0,
+        _ => unreachable!("a padding rule this test does not know"),
+    };
+    if !padding_ok {
+        return Err((codes::BASE64_INVALID_PADDING, None));
+    }
+    // 4. The bits: six for each value, whole bytes out, zeros left over.
+    let mut bytes = Vec::new();
+    let mut bits = 0u32;
+    let mut count = 0;
+    for value in values {
+        bits = (bits << 6) | value;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+            bits &= (1 << count) - 1;
+        }
+    }
+    if bits != 0 {
+        return Err((codes::BASE64_TRAILING_BITS, None));
+    }
+    Ok(bytes)
+}
+
+fn reference_hex_verdict(preset: Hex, text: &[u8]) -> Verdict {
+    let (digits, _) = hex_reference(preset);
+    let mut values = Vec::new();
+    for (place, &c) in text.iter().enumerate() {
+        match digits.iter().position(|&digit| digit == c) {
+            // Places 16 to 21 are `A` to `F` of the preset that reads both.
+            Some(found) => values.push(if found >= 16 { found - 6 } else { found } as u8),
+            None => return Err((codes::HEX_INVALID_CHAR, Some(place as u64))),
+        }
+    }
+    if values.len() % 2 != 0 {
+        return Err((codes::HEX_ODD_LENGTH, None));
+    }
+    Ok(values
+        .chunks(2)
+        .map(|pair| (pair[0] << 4) | pair[1])
+        .collect())
+}
+
+/// A base64 codec for every option set, with what the reference needs.
+fn every_base64_option_set() -> Vec<(Base64, &'static [u8; 64], Padding, bool)> {
+    let mut all = Vec::new();
+    for preset in BASE64_PRESETS {
+        // The preset as it is, and then every rule set by name.
+        let own = if preset.padded {
+            Padding::Required
+        } else {
+            Padding::Forbidden
+        };
+        all.push((preset.codec, preset.alphabet, own, false));
+        for padding in [Padding::Required, Padding::Forbidden, Padding::Optional] {
+            for skip in [false, true] {
+                let codec = preset.codec.decode_padding(padding).ignore_whitespace(skip);
+                all.push((codec, preset.alphabet, padding, skip));
+            }
+        }
+    }
+    assert_eq!(all.len(), 28);
+    all
+}
+
+/// Checks `decode` and `decode_into` of one codec against a verdict.
+#[track_caller]
+fn assert_verdict(
+    expected: &Verdict,
+    decoded: xbase::Result<Vec<u8>>,
+    decode_into: impl Fn(&mut [u8]) -> xbase::Result<usize>,
+    room: usize,
+    what: &dyn std::fmt::Debug,
+) {
+    let got = verdict_of(decoded);
+    assert_eq!(&got, expected, "decode of {what:?}");
+    let mut out = vec![0x5Au8; room + 2];
+    match decode_into(&mut out) {
+        Ok(written) => {
+            let bytes = expected.as_ref().expect("decode_into took bad text");
+            assert_eq!(&out[..written], bytes.as_slice(), "decode_into of {what:?}");
+            assert!(out[written..].iter().all(|&b| b == 0x5A), "{what:?}");
+        }
+        Err(error) => {
+            let code_and_position = (error.code(), error.position());
+            let wanted = expected
+                .as_ref()
+                .expect_err("decode_into refused good text");
+            assert_eq!(code_and_position, (wanted.0, wanted.1), "{what:?}");
+            assert!(out.iter().all(|&b| b == 0), "{what:?}");
+        }
+    }
+}
+
+/// One text through every base64 option set and the reference.
+fn check_base64_option_sets(codecs: &[(Base64, &'static [u8; 64], Padding, bool)], text: &[u8]) {
+    for &(codec, alphabet, padding, skip) in codecs {
+        let expected = reference_base64_verdict(alphabet, padding, skip, text);
+        assert_verdict(
+            &expected,
+            codec.decode(text),
+            |out| codec.decode_into(text, out).map(<[u8]>::len),
+            codec.decoded_len_max(text.len()),
+            &(codec, text),
+        );
+    }
+}
+
+/// Bytes of every kind a base64 decoder tells apart: symbols of each
+/// range with and without unused bits, the symbols next to the ranges,
+/// the four that differ between the alphabets, padding, the four kinds
+/// of white space and two that are not, and bytes that are not text.
+const BASE64_KINDS: &[u8] = b"AQgwZaz019+/-_= \t\r\n\x0b\x0c\x00\x7f\x80\xff!@[`{:,.";
+
+#[test]
+fn every_base64_option_set_agrees_with_the_reference_on_two_bytes() {
+    // Every text of one byte, and every text of two bytes where one of
+    // the two is of a chosen kind and the other is any of the 256.
+    let codecs = every_base64_option_set();
+    for a in 0..=255u8 {
+        check_base64_option_sets(&codecs, &[a]);
+        for &b in BASE64_KINDS {
+            check_base64_option_sets(&codecs, &[a, b]);
+            check_base64_option_sets(&codecs, &[b, a]);
+        }
+    }
+}
+
+/// Every text of two bytes whose first byte is in `first`, over all 256
+/// values. In parts, so that the parts run side by side.
+fn base64_option_sets_on_all_two_bytes(first: std::ops::RangeInclusive<u8>) {
+    let codecs = every_base64_option_set();
+    for a in first {
+        for b in 0..=255u8 {
+            check_base64_option_sets(&codecs, &[a, b]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "65 536 texts for each of 28 codecs: run with --release -- --ignored"]
+fn every_base64_option_set_agrees_with_the_reference_on_all_two_bytes_1() {
+    base64_option_sets_on_all_two_bytes(0..=127);
+}
+
+#[test]
+#[ignore = "65 536 texts for each of 28 codecs: run with --release -- --ignored"]
+fn every_base64_option_set_agrees_with_the_reference_on_all_two_bytes_2() {
+    base64_option_sets_on_all_two_bytes(128..=255);
+}
+
+#[test]
+fn every_base64_option_set_agrees_with_the_reference_on_short_texts() {
+    let codecs = every_base64_option_set();
+    check_base64_option_sets(&codecs, b"");
+    // Every text of three to five characters over a small set that has
+    // each kind: symbols with and without unused bits, the two symbols
+    // that differ between the alphabets, padding, white space, rubbish.
+    for_every_text(b"Zgh=-+ \n!", 3, 5, |text| {
+        check_base64_option_sets(&codecs, text);
+    });
+}
+
+#[test]
+fn every_base64_option_set_agrees_with_the_reference_on_changed_texts() {
+    // Longer ones: valid text of each preset, changed a little.
+    let codecs = every_base64_option_set();
+    let mut rng = Rng::new(common::DEFAULT_SEED ^ 21);
+    for _ in 0..2_000 {
+        let data = rng.byte_string();
+        for preset in BASE64_PRESETS {
+            let mut text = preset.codec.encode(&data).unwrap().into_bytes();
+            for _ in 0..rng.range(0, 3) {
+                text = mutate::any(&mut rng, &text);
+            }
+            check_base64_option_sets(&codecs, &text);
+        }
+    }
+}
+
+#[test]
+fn every_hex_preset_agrees_with_the_reference() {
+    let check = |text: &[u8]| {
+        for preset in HEX_PRESETS {
+            let expected = reference_hex_verdict(preset, text);
+            assert_verdict(
+                &expected,
+                preset.decode(text),
+                |out| preset.decode_into(text, out).map(<[u8]>::len),
+                text.len() / 2,
+                &(preset, text),
+            );
+        }
+    };
+    check(b"");
+    for a in 0..=255u8 {
+        check(&[a]);
+        for b in 0..=255u8 {
+            check(&[a, b]);
+        }
+    }
+    for_every_text(b"09afAFgG \n", 3, 5, check);
+    let mut rng = Rng::new(common::DEFAULT_SEED ^ 22);
+    for _ in 0..common::DEFAULT_CASES {
+        let data = rng.byte_string();
+        for preset in HEX_PRESETS {
+            let mut text = preset.encode(&data).unwrap().into_bytes();
+            for _ in 0..rng.range(0, 3) {
+                text = mutate::any(&mut rng, &text);
+            }
+            check(&text);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Property 6: the buffer rules, for every size of buffer. Encoding into
+// a buffer that is too small writes nothing. Decoding sets the whole
+// buffer to zero on every error, a buffer that is too small included,
+// and reports that error only for valid text.
+// ---------------------------------------------------------------------
+
+/// `encode_into` and `decode_into` of one codec with every buffer size
+/// from 0 to two more than needed.
+fn sweep_buffers(
+    data: &[u8],
+    text: &str,
+    encode_into: impl Fn(&mut [u8]) -> xbase::Result<usize>,
+    decode_into: impl Fn(&mut [u8]) -> xbase::Result<usize>,
+    what: &dyn std::fmt::Debug,
+) {
+    for size in 0..=text.len() + 2 {
+        let mut out = vec![0x5Au8; size];
+        match encode_into(&mut out) {
+            Ok(written) => {
+                assert!(size >= text.len(), "{what:?} {size}");
+                assert_eq!(&out[..written], text.as_bytes(), "{what:?} {size}");
+                assert!(out[written..].iter().all(|&b| b == 0x5A), "{what:?} {size}");
+            }
+            Err(error) => {
+                assert!(size < text.len(), "{what:?} {size}");
+                assert_eq!(error.code(), codes::ENCODING_BUFFER_TOO_SMALL);
+                assert_eq!(error.attr("needed"), Some(&xbase::Attr::from(text.len())));
+                assert_eq!(error.attr("got"), Some(&xbase::Attr::from(size)));
+                // Nothing was written.
+                assert!(out.iter().all(|&b| b == 0x5A), "{what:?} {size}");
+            }
+        }
+    }
+    for size in 0..=data.len() + 2 {
+        let mut out = vec![0x5Au8; size];
+        match decode_into(&mut out) {
+            Ok(written) => {
+                assert!(size >= data.len(), "{what:?} {size}");
+                assert_eq!(&out[..written], data, "{what:?} {size}");
+                assert!(out[written..].iter().all(|&b| b == 0x5A), "{what:?} {size}");
+            }
+            Err(error) => {
+                assert!(size < data.len(), "{what:?} {size}");
+                assert_eq!(error.code(), codes::ENCODING_BUFFER_TOO_SMALL);
+                assert_eq!(error.attr("needed"), Some(&xbase::Attr::from(data.len())));
+                assert_eq!(error.attr("got"), Some(&xbase::Attr::from(size)));
+                // The whole buffer is zero, not only the part in use.
+                assert!(out.iter().all(|&b| b == 0), "{what:?} {size}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_buffer_size_from_nothing_to_more_than_enough() {
+    let mut rng = Rng::new(common::DEFAULT_SEED ^ 23);
+    for len in 0..=23usize {
+        let data = rng.bytes(len);
+        for preset in HEX_PRESETS {
+            let text = preset.encode(&data).unwrap();
+            sweep_buffers(
+                &data,
+                &text,
+                |out| preset.encode_into(&data, out).map(str::len),
+                |out| preset.decode_into(text.as_bytes(), out).map(<[u8]>::len),
+                &preset,
+            );
+        }
+        for (codec, _, _, _) in every_base64_option_set() {
+            let text = codec.encode(&data).unwrap();
+            if codec.decode(&text).is_err() {
+                // A padding rule set against the encoder of the codec:
+                // its own text is bad text (see the next test).
+                continue;
+            }
+            sweep_buffers(
+                &data,
+                &text,
+                |out| codec.encode_into(&data, out).map(str::len),
+                |out| codec.decode_into(text.as_bytes(), out).map(<[u8]>::len),
+                &codec,
+            );
+        }
+    }
+}
+
+#[test]
+fn bad_text_is_bad_text_for_every_buffer_size() {
+    // The buffer is looked at last: text that breaks a rule gives the
+    // error of that rule with a buffer of any size, never
+    // `buffer_too_small`. The buffer is zero afterwards.
+    let base64_cases: [(Base64, &[u8], &str); 6] = [
+        (base64::STANDARD, b"Zm9vYmF!", codes::BASE64_INVALID_CHAR),
+        (base64::STANDARD, b"Zm9vYmFy\n", codes::BASE64_INVALID_CHAR),
+        (base64::STANDARD, b"Zm9vYmFyZ", codes::BASE64_INVALID_LENGTH),
+        (base64::STANDARD, b"Zm9vYmE", codes::BASE64_INVALID_PADDING),
+        (
+            base64::STANDARD_NO_PAD,
+            b"Zm9vYmE=",
+            codes::BASE64_INVALID_PADDING,
+        ),
+        (base64::STANDARD, b"Zm9vYmF=", codes::BASE64_TRAILING_BITS),
+    ];
+    for (codec, text, code) in base64_cases {
+        for size in 0..=10usize {
+            let mut out = vec![0x5Au8; size];
+            let error = codec.decode_into(text, &mut out).unwrap_err();
+            assert_eq!(error.code(), code, "{size}");
+            assert!(out.iter().all(|&b| b == 0), "{size}");
+        }
+    }
+    let hex_cases: [(&[u8], &str); 4] = [
+        (b"deadbeeg", codes::HEX_INVALID_CHAR),
+        (b"deadbee\n", codes::HEX_INVALID_CHAR),
+        (b"deadbeefg", codes::HEX_INVALID_CHAR),
+        (b"deadbeef0", codes::HEX_ODD_LENGTH),
+    ];
+    for (text, code) in hex_cases {
+        for size in 0..=7usize {
+            let mut out = vec![0x5Au8; size];
+            let error = hex::LOWER.decode_into(text, &mut out).unwrap_err();
+            assert_eq!(error.code(), code, "{size}");
+            assert!(out.iter().all(|&b| b == 0), "{size}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Property 7: one wording for each error of the `xbase.encoding` group,
+// whatever codec gives it. (Review finding A7.)
+// ---------------------------------------------------------------------
+
+#[test]
+fn hex_and_base64_word_the_shared_errors_alike() {
+    let mut none = [0u8; 0];
+    let messages = [
+        hex::LOWER
+            .encode_into(b"f", &mut none)
+            .unwrap_err()
+            .message()
+            .to_owned(),
+        hex::LOWER
+            .decode_into(b"66", &mut none)
+            .unwrap_err()
+            .message()
+            .to_owned(),
+        base64::STANDARD
+            .encode_into(b"f", &mut none)
+            .unwrap_err()
+            .message()
+            .to_owned(),
+        base64::STANDARD
+            .decode_into(b"Zg==", &mut none)
+            .unwrap_err()
+            .message()
+            .to_owned(),
+    ];
+    for message in &messages {
+        assert_eq!(message, "the output buffer is too small");
+    }
+    let too_long = [
+        hex::encoded_len(usize::MAX).unwrap_err(),
+        base64::STANDARD.encoded_len(usize::MAX).unwrap_err(),
+    ];
+    for error in &too_long {
+        assert_eq!(error.code(), codes::ENCODING_TOO_LONG);
+        assert_eq!(
+            error.message(),
+            "the encoded length does not fit the address space"
+        );
+    }
+}

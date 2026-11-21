@@ -156,21 +156,33 @@ fn unpadded_lengths() {
 
 #[test]
 fn impossible_lengths_fail_in_every_padding_mode() {
-    // C2: the length rule is the same for every preset and padding rule,
-    // and it comes before every other check.
-    for (_, preset, table, _) in presets() {
+    // C2: the length rule is the same for every preset and padding rule.
+    // It comes after the character rule and before the padding rule
+    // (changed by the ruling on the order of checks).
+    for (name, preset, table, _) in presets() {
         for padding in [Padding::Required, Padding::Forbidden, Padding::Optional] {
             let codec = preset.decode_padding(padding);
+            // With the Crockford alphabet and padding forbidden, `=` is
+            // not padding but a bad character.
+            let reads_padding = !(name.starts_with("CROCKFORD") && padding == Padding::Forbidden);
             for len in [1usize, 3, 6, 9, 11, 14, 17, 25] {
                 let zero = char::from(table[0]);
                 let text: String = std::iter::repeat_n(zero, len).collect();
                 expect_code(codec.decode(&text), INVALID_LENGTH);
-                // Bad characters, padding and white space do not change
-                // it: the length is looked at first.
-                expect_code(codec.decode("!".repeat(len)), INVALID_LENGTH);
-                expect_code(codec.decode("=".repeat(len)), INVALID_LENGTH);
-                expect_code(codec.decode(" ".repeat(len)), INVALID_LENGTH);
-                expect_code(codec.decode(vec![0xFFu8; len]), INVALID_LENGTH);
+                // Padding does not change it: the length is looked at
+                // before the padding.
+                if reads_padding {
+                    expect_code(codec.decode("=".repeat(len)), INVALID_LENGTH);
+                } else {
+                    expect_bad_char(codec.decode("=".repeat(len)), 0);
+                }
+                // A bad character does: it is reported first.
+                expect_bad_char(codec.decode("!".repeat(len)), 0);
+                expect_bad_char(codec.decode(" ".repeat(len)), 0);
+                expect_bad_char(codec.decode(vec![0xFFu8; len]), 0);
+                let mut last_bad = text.clone().into_bytes();
+                last_bad[len - 1] = b'!';
+                expect_bad_char(codec.decode(&last_bad), (len - 1) as u64);
             }
         }
     }
@@ -215,7 +227,7 @@ fn padding_counts() {
         "MZXW6==",          // 2 of the 3
         "MZXW6=======",     // 7 where 3 are right
         "MZXW6YQ=========", // 9 where 1 is right
-        "MZXW6YTB=",        // 9 characters: the length rule comes first
+        "MZXW6YTB=",        // 9 characters: the length before the padding
         "==",
         "====",
     ] {
@@ -516,7 +528,7 @@ fn crockford_reads_as_people_write() {
     expect_bad_char(CROCKFORD.decode("csqpyrku"), 7);
     // No hyphens.
     expect_bad_char(CROCKFORD.decode("CSQP-YRK1E8-"), 4);
-    expect_code(CROCKFORD.decode("CSQP-YRK1"), INVALID_LENGTH);
+    expect_bad_char(CROCKFORD.decode("CSQP-YRK1"), 4);
     expect_bad_char(CROCKFORD.decode("-0"), 0);
     expect_bad_char(CROCKFORD.decode("CSQPY-RK1E8-"), 5);
     // No check symbols.
@@ -601,9 +613,12 @@ fn crockford_length_and_trailing_bit_rules() {
         expect_code(preset.decode("CSQPZ"), TRAILING_BITS);
         expect_code(preset.decode("CSQPYRH"), TRAILING_BITS);
         expect_code(preset.decode("CSQPYRK1E9"), TRAILING_BITS);
-        // Length first, then the character.
-        expect_code(preset.decode("U"), INVALID_LENGTH);
-        expect_code(preset.decode("CR="), INVALID_LENGTH);
+        // The character first, then the length (changed by the ruling
+        // on the order of checks). `=` is a bad character here.
+        expect_bad_char(preset.decode("U"), 0);
+        expect_bad_char(preset.decode("CR="), 2);
+        expect_code(preset.decode("C"), INVALID_LENGTH);
+        expect_code(preset.decode("CSQ"), INVALID_LENGTH);
         // A bad character before the trailing bits.
         expect_bad_char(preset.decode("US"), 0);
     }
@@ -619,21 +634,25 @@ fn white_space_is_refused_by_default() {
     for (name, preset, _, _) in presets() {
         for space in [" ", "\t", "\r", "\n"] {
             for at in 0..=text.len() {
-                // One more character makes a length that no text has, and
-                // the length rule comes first.
+                // One more character makes a length that no text has.
+                // The character rule comes first, so it is the white
+                // space that is reported, not the length (changed by
+                // the ruling on the order of checks). With two, the
+                // length is possible, and the result is the same.
                 let one = format!("{}{space}{}", &text[..at], &text[at..]);
-                expect_code(preset.decode(&one), INVALID_LENGTH);
-                // With two, the length is possible, and the text is
-                // still refused.
                 let two = format!("{}{space}{space}{}", &text[..at], &text[at..]);
-                let result = preset.decode(&two);
-                if name == "STANDARD" {
-                    // White space among the symbols is the first bad
-                    // character. From the first `=` on, that `=` is: it
-                    // is no longer at the end of the text.
-                    expect_bad_char(result, at.min(10) as u64);
-                } else {
-                    assert!(result.is_err(), "{name}");
+                for spaced in [one, two] {
+                    let result = preset.decode(&spaced);
+                    if name == "STANDARD" {
+                        // White space among the symbols is the first bad
+                        // character. From the first `=` on, that `=` is:
+                        // it is no longer at the end of the text.
+                        expect_bad_char(result, at.min(10) as u64);
+                    } else {
+                        // The other presets do not read all of this
+                        // text, but a bad character it is.
+                        expect_code(result, INVALID_CHAR);
+                    }
                 }
             }
         }
@@ -1053,38 +1072,133 @@ fn decode_into_zeroes_the_buffer_on_every_error() {
             let mut buf = vec![0xEEu8; size];
             let result = preset.decode_into(text.as_bytes(), &mut buf);
             let error = result.expect_err(text);
-            // A buffer that is too small is found after the length rule
-            // and before the characters are looked at.
-            let needed = text.trim_end_matches('=').len() * 5 / 8;
-            let needed = if preset == STANDARD_NO_PAD { 6 } else { needed };
-            if code != INVALID_LENGTH && size < needed {
-                assert_eq!(error.code(), BUFFER_TOO_SMALL, "{text} {size}");
-            } else {
-                assert_eq!(error.code(), code, "{text} {size}");
-            }
+            // Bad text is reported as bad text, whatever the size of the
+            // buffer is: a buffer that is too small is looked at last,
+            // and only for valid text.
+            assert_eq!(error.code(), code, "{text} {size}");
             assert_eq!(buf, vec![0u8; size], "{text} {size}");
         }
+    }
+    // Valid text and a buffer that is too small: zero as well.
+    for size in [0usize, 1, 5] {
+        let mut buf = vec![0xEEu8; size];
+        let error = expect_code(
+            STANDARD.decode_into(b"MZXW6YTBOI======", &mut buf),
+            BUFFER_TOO_SMALL,
+        );
+        assert_eq!(error.attr("needed"), Some(&Attr::U64(6)));
+        assert_eq!(error.attr("got"), Some(&Attr::U64(size as u64)));
+        assert_eq!(buf, vec![0u8; size]);
     }
 }
 
 #[test]
 fn order_of_checks() {
-    // C3: the order of section 3.3. Length, first bad character, padding,
-    // trailing bits.
-    // Length before everything.
-    expect_code(STANDARD.decode("!Z="), INVALID_LENGTH);
+    // C3: the order of checks. First bad character, length, padding,
+    // trailing bits; and for `decode_into`, the buffer last. (Changed by
+    // the ruling on the order of checks: the character rule used to come
+    // after the length rule.)
+    // A bad character before a bad length.
+    expect_bad_char(STANDARD.decode("!Z="), 0);
+    expect_bad_char(STANDARD.decode("MZXW6YTB\n"), 8);
+    expect_bad_char(STANDARD_NO_PAD.decode("MY!"), 2);
     // A bad character before bad padding and before trailing bits.
     expect_bad_char(STANDARD.decode("!Z=="), 0);
     expect_bad_char(STANDARD.decode("M!"), 1);
     expect_bad_char(STANDARD.decode("MZ!====="), 2);
     expect_bad_char(STANDARD_NO_PAD.decode("M!======"), 1);
     expect_bad_char(STANDARD.decode("mz"), 0);
+    // A bad length before bad padding and before trailing bits.
+    expect_code(STANDARD.decode("MY="), INVALID_LENGTH);
+    expect_code(STANDARD_NO_PAD.decode("MY="), INVALID_LENGTH);
+    expect_code(STANDARD.decode("MZX"), INVALID_LENGTH);
+    expect_code(STANDARD_NO_PAD.decode("777"), INVALID_LENGTH);
     // Bad padding before trailing bits.
     expect_code(STANDARD.decode("MZ"), INVALID_PADDING);
     expect_code(STANDARD.decode("MZ=="), INVALID_PADDING);
     expect_code(STANDARD_NO_PAD.decode("MZ======"), INVALID_PADDING);
     // Trailing bits last.
     expect_code(STANDARD.decode("MZ======"), TRAILING_BITS);
+}
+
+/// For each pair of rules: a text that breaks both, the code of the
+/// rule that comes first, a text that breaks only the second, and its
+/// code. All for `STANDARD` (padding required).
+const TWO_RULES: [(&str, &str, &str, &str, &str); 6] = [
+    (
+        "character and length",
+        "MZXW6YTB!",
+        INVALID_CHAR,
+        "MZXW6YTBM",
+        INVALID_LENGTH,
+    ),
+    (
+        "character and padding",
+        "M!",
+        INVALID_CHAR,
+        "MY",
+        INVALID_PADDING,
+    ),
+    (
+        "character and bits",
+        "!Z======",
+        INVALID_CHAR,
+        "MZ======",
+        TRAILING_BITS,
+    ),
+    (
+        "length and padding",
+        "MY=",
+        INVALID_LENGTH,
+        "MY==",
+        INVALID_PADDING,
+    ),
+    (
+        "length and bits",
+        "MZ=======",
+        INVALID_LENGTH,
+        "MZ======",
+        TRAILING_BITS,
+    ),
+    (
+        "padding and bits",
+        "MZ",
+        INVALID_PADDING,
+        "MZ======",
+        TRAILING_BITS,
+    ),
+];
+
+#[test]
+fn two_rules_broken_at_once() {
+    // C3: every pair of rules, so that the order is pinned by tests and
+    // not only by the documents.
+    for (pair, both, first, alone, second) in TWO_RULES {
+        expect_code(STANDARD.decode(both), first);
+        expect_code(STANDARD.decode(alone), second);
+        // The fifth rule, the room in the buffer of `decode_into`, comes
+        // after all of them: no size of buffer changes the error of bad
+        // text. The buffer is zero afterwards.
+        for text in [both, alone] {
+            let code = if text == both { first } else { second };
+            for size in [0usize, 1, 3, 64] {
+                let mut buf = vec![0xEEu8; size];
+                expect_code(STANDARD.decode_into(text.as_bytes(), &mut buf), code);
+                assert_eq!(buf, vec![0u8; size], "{pair} {size}");
+            }
+        }
+    }
+    // Only valid text is told that its buffer is too small.
+    let mut none = [0u8; 0];
+    expect_code(
+        STANDARD.decode_into(b"MY======", &mut none),
+        BUFFER_TOO_SMALL,
+    );
+    // With the Crockford presets `=` is a character, so the pairs with
+    // padding become pairs with the character rule.
+    expect_bad_char(CROCKFORD.decode("CS="), 2);
+    expect_bad_char(CROCKFORD_STRICT.decode("CR======"), 2);
+    expect_code(CROCKFORD.decode("CSQ"), INVALID_LENGTH);
 }
 
 #[test]
@@ -1229,4 +1343,52 @@ fn one_mebibyte_round_trips() {
         );
         assert!(preset.decode(&text).unwrap() == data, "{name}");
     }
+}
+
+#[test]
+fn a_padding_rule_set_against_the_encoder() {
+    // Review finding A5: `decode_padding` changes the decoder only. This
+    // pins, for every preset and every rule, whether the codec reads the
+    // text it writes itself.
+    for (name, preset, _, pads) in presets() {
+        for padding in [Padding::Required, Padding::Forbidden, Padding::Optional] {
+            let codec = preset.decode_padding(padding);
+            for len in 0..=11usize {
+                let data = vec![0xA7u8; len];
+                let text = codec.encode(&data).unwrap();
+                // The encoder did not change.
+                assert_eq!(text, preset.encode(&data).unwrap());
+                let text_has_padding = pads && len % 5 != 0;
+                let text_would_need_padding = len % 5 != 0;
+                let reads_own_output = match padding {
+                    Padding::Optional => true,
+                    Padding::Required => pads || !text_would_need_padding,
+                    Padding::Forbidden => !text_has_padding,
+                    _ => unreachable!("a padding rule this test does not know"),
+                };
+                if reads_own_output {
+                    assert_eq!(
+                        codec.decode(&text).unwrap(),
+                        data,
+                        "{name} {padding:?} {len}"
+                    );
+                } else {
+                    expect_code(codec.decode(&text), INVALID_PADDING);
+                }
+            }
+        }
+    }
+    // The cases of the review, by name.
+    let odd = STANDARD_NO_PAD.decode_padding(Padding::Required);
+    expect_code(odd.decode(odd.encode("f").unwrap()), INVALID_PADDING);
+    let odd = STANDARD.decode_padding(Padding::Forbidden);
+    expect_code(odd.decode(odd.encode("f").unwrap()), INVALID_PADDING);
+    let odd = CROCKFORD.decode_padding(Padding::Required);
+    assert_eq!(odd.encode("f").unwrap(), "CR");
+    expect_code(odd.decode("CR"), INVALID_PADDING);
+    assert_eq!(odd.decode("CR======").unwrap(), b"f");
+    // `Optional` is the way to read both forms.
+    let both = CROCKFORD.decode_padding(Padding::Optional);
+    assert_eq!(both.decode("CR").unwrap(), b"f");
+    assert_eq!(both.decode("CR======").unwrap(), b"f");
 }

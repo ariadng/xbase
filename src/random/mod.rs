@@ -33,18 +33,23 @@
 //!   must not look like a key.
 //! - **`Ok` means the same for every length.** A call that needs no
 //!   random bits (`fill(&mut [])`, `bytes(0)`, `array::<0>()`, a
-//!   [`shuffle`] of one item, a [`choose`] from nothing) still checks the
-//!   source. It succeeds where a call for real bytes would succeed and
-//!   fails where that would fail. Only an argument error
+//!   [`shuffle`] of one item, a [`choose`] from nothing) still opens and
+//!   checks the source, as [`ready`] does; it only reads no byte. It
+//!   succeeds where a call for real bytes would succeed and fails where
+//!   that would fail. Only an argument error
 //!   (`xbase.random.empty_range`) is reported without asking the source.
-//! - **No function here panics**, for any argument.
+//! - **No function here panics**, for any argument. One thing is not a
+//!   panic and is not covered by this: [`array()`] puts its `N` bytes on
+//!   the stack, and a very large `N` can overflow the stack, which ends
+//!   the program. `N` is fixed when the program is compiled, never by
+//!   input. For large sizes use [`bytes`] or [`fill`].
 //!
 //! # Platforms
 //!
 //! | Platform | What happens | Status |
 //! |---|---|---|
 //! | Linux, Android | `/dev/urandom`, checked on every call to be character device 1:9; `/dev/random` (1:8) is read once for seeding | Linux x86-64: **tested**. Android and other architectures: the same code, not tested |
-//! | macOS, iOS, the BSDs, other Unix | `/dev/urandom`, checked on every call to be a character device (device numbers differ by system and are not checked); no seeding step, as these systems seed at boot or wait | by design; type-checked, **not tested** |
+//! | macOS, iOS, the BSDs, other Unix | `/dev/urandom`, checked on every call to be a character device with the same device number as the first time it was opened (the numbers differ by system, so no fixed number is checked); no seeding step, as these systems seed at boot or wait | by design; type-checked, **not tested** |
 //! | Windows, wasm, anything that is not Unix | **every function returns an error** with the code `xbase.random.unsupported` | type-checked, not tested |
 //!
 //! Safe Rust with the standard library alone has no way to reach the
@@ -59,17 +64,41 @@
 //!   program that later runs out of file descriptors still gets random
 //!   numbers.
 //! - **The handle is checked on every call**, with `fstat` on the open
-//!   handle, before the read and again after it. If other code closed the
-//!   descriptor and its number went to another file, or if `/dev/urandom`
-//!   is a regular file, a pipe or a link to something else, the check
-//!   fails. The device is then opened and checked once more, and if that
-//!   fails the call returns `xbase.random.not_a_device`. Bytes are never
-//!   taken from a file that is not the random device. What the check
-//!   cannot see is a different device that root created with the same
-//!   numbers; root can do anything in any case. One more limit: if
-//!   someone with the right to change `/dev` puts a named pipe there, the
-//!   open itself waits for as long as nothing writes to the pipe. The
-//!   call then hangs; it does not return bytes from the pipe.
+//!   handle, once before the read and once after it. If other code
+//!   closed the descriptor and its number went to another file, or if
+//!   `/dev/urandom` is a regular file, a pipe or a link to something
+//!   else, the check fails. The device is then opened and checked once
+//!   more, and if that fails the call returns
+//!   `xbase.random.not_a_device`.
+//! - **What the check catches:** a handle that is not the random device
+//!   at one of the two looks. Bytes read through such a handle are
+//!   thrown away, never returned.
+//! - **What the check cannot catch:**
+//!   - Other code in the same program that closes the descriptor and
+//!     lets another file take its number *during* a read, and puts the
+//!     random device back on the number before the second look. Both
+//!     looks then pass, and the bytes of that read came from the other
+//!     file. Safe code has no way to read "only if this is still the
+//!     same file". Only a program that closes descriptors it does not
+//!     own can get there; nothing outside the program can.
+//!   - The read itself, when the second look does refuse it: it has
+//!     happened by then. It may have taken bytes out of a pipe or a
+//!     socket of that other code, or waited on it.
+//!   - A different device that root created with the same numbers. Root
+//!     can do anything in any case.
+//!   - On systems other than Linux and Android, whether the *first*
+//!     handle was the right character device: there is no fixed number
+//!     to compare with. Every later handle must be the same device as
+//!     that first one.
+//! - **A named pipe in the place of a device.** Opening a pipe waits
+//!   for as long as nothing writes to it. On Linux and Android, on the
+//!   architectures where xbase knows the value of the flag for certain
+//!   (x86, ARM, RISC-V, s390x, PowerPC, LoongArch, MIPS and SPARC, 32
+//!   and 64 bits), the devices are opened without waiting; a pipe then
+//!   fails the check at once and the call returns an error. On every
+//!   other system a pipe put there by someone with the right to change
+//!   `/dev` makes the call hang. In neither case are bytes from the
+//!   pipe returned.
 //! - Reads are repeated until the buffer is full. An interrupted read is
 //!   retried, 1 024 times in a row at most. End of file is an error.
 //!
@@ -206,6 +235,14 @@ pub fn bytes(len: usize) -> Result<Vec<u8>> {
 /// An array of `N` random bytes.
 ///
 /// `array::<0>()` is an empty array; the source is still checked.
+///
+/// **The array lives on the stack**, here and in the caller. That is
+/// right for keys, nonces and IDs. A very large `N` (megabytes) can
+/// overflow the stack, and a stack overflow ends the program; it is not
+/// an error that can be returned. `N` is fixed at compile time, never by
+/// input. For large sizes use [`bytes`], which puts them on the heap and
+/// returns an error when the memory cannot be had, or [`fill`] on a
+/// buffer of your own.
 ///
 /// # Errors
 ///
