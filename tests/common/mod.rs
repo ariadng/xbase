@@ -101,7 +101,15 @@ pub fn first_unsafe_char(text: &str) -> Option<char> {
             || (0x202A..=0x202E).contains(&cp)
             || (0x2066..=0x2069).contains(&cp)
             || (0x200B..=0x200D).contains(&cp)
-            || cp == 0x2060
+            || (0x2060..=0x2064).contains(&cp)
+            || (0x206A..=0x206F).contains(&cp)
+            || cp == 0x00AD
+            || cp == 0x034F
+            || (0x115F..=0x1160).contains(&cp)
+            || (0x17B4..=0x17B5).contains(&cp)
+            || (0x180B..=0x180F).contains(&cp)
+            || cp == 0x3164
+            || cp == 0xFFA0
             || cp == 0xFEFF
             || (0xFFF9..=0xFFFB).contains(&cp)
             || (0xE0000..=0xE007F).contains(&cp)
