@@ -34,6 +34,9 @@ use std::fmt;
 ///   U+2066 to U+2069;
 /// - invisible characters: U+200B to U+200D, U+2060, U+FEFF, U+FFF9 to
 ///   U+FFFB;
+/// - more characters that print as nothing or as a blank: the soft hyphen
+///   U+00AD, U+034F, U+115F, U+1160, U+17B4, U+17B5, U+180B to U+180F,
+///   U+2061 to U+2064, U+206A to U+206F, U+3164, U+FFA0;
 /// - the tag block, U+E0000 to U+E007F.
 ///
 /// The backslash and the double quote are not in this set. The writers
@@ -43,11 +46,18 @@ pub(crate) fn is_unsafe_char(c: char) -> bool {
         u32::from(c),
         0x0000..=0x001F
             | 0x007F..=0x009F
+            | 0x00AD
+            | 0x034F
             | 0x061C
+            | 0x115F..=0x1160
+            | 0x17B4..=0x17B5
+            | 0x180B..=0x180F
             | 0x200B..=0x200F
             | 0x2028..=0x202E
-            | 0x2060
-            | 0x2066..=0x2069
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0x3164
+            | 0xFFA0
             | 0xFEFF
             | 0xFFF9..=0xFFFB
             | 0xE0000..=0xE007F
@@ -180,6 +190,15 @@ mod tests {
             (0x2066, 0x2069),
             (0x200B, 0x200D),
             (0x2060, 0x2060),
+            (0x00AD, 0x00AD),
+            (0x034F, 0x034F),
+            (0x115F, 0x1160),
+            (0x17B4, 0x17B5),
+            (0x180B, 0x180F),
+            (0x2061, 0x2064),
+            (0x206A, 0x206F),
+            (0x3164, 0x3164),
+            (0xFFA0, 0xFFA0),
             (0xFEFF, 0xFEFF),
             (0xFFF9, 0xFFFB),
             (0xE0000, 0xE007F),
