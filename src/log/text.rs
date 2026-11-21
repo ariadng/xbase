@@ -53,10 +53,12 @@ impl TextSink {
         self
     }
 
-    /// Sets the clock, so that tests get fixed times.
+    /// Sets the clock that gives the time of each line, so that tests
+    /// get fixed times. Without it, a line shows the time its record was
+    /// made.
     #[must_use]
     pub fn clock(mut self, now: fn() -> SystemTime) -> Self {
-        self.options.clock = now;
+        self.options.clock = Some(now);
         self
     }
 

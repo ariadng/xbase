@@ -103,8 +103,8 @@ pub(crate) fn guard::run(work: impl FnOnce() -> crate::Result<()>) -> Outcome;
 pub(crate) fn global::count(outcome: Outcome);                   // adds to the counters of stats()
 pub(crate) const fn Level::number(self) -> u8;                   // 1..=5
 pub(crate) const fn LevelFilter::{number, from_number, passes};
-pub(crate) struct line::LineOptions { timestamps: bool, clock: fn() -> SystemTime, redact: Redact, max_value_bytes: usize }
-pub(crate) fn LineOptions::{new, set_max_value_bytes, add_redacted_words};
+pub(crate) struct line::LineOptions { timestamps: bool, clock: Option<fn() -> SystemTime>, redact: Redact, max_value_bytes: usize }
+pub(crate) fn LineOptions::{new, time_of, set_max_value_bytes, add_redacted_words};   // time_of(&record): the sink's clock, or else record.time()
 pub(crate) enum line::LineFormat { Text, Json }
 pub(crate) fn line::build_line(format: LineFormat, options: &LineOptions, record: &Record<'_>) -> Result<String>;  // stub
 pub(crate) struct redact::Redact { use_defaults: bool, extra_words: Vec<String> }   // hides(&self, key) is a stub
@@ -113,6 +113,8 @@ pub(crate) const redact::DEFAULT_REDACTED_WORDS: [&str; 11];
 ```
 
 Every cap is a constant in `src/limits.rs`; a unit test there pins the values of plan 5.4. `RANDOM_DRAW_BUFFER_BYTES` (256) is there for R1.
+
+On `wasm32-unknown-unknown` a record carries 1970-01-01 as its time and the clock is not read (std would panic there); that keeps the platform statement of proposal 9 true for logging with `timestamps(false)`. It is type-checked only.
 
 How the dispatch works today, for G1 and G2: `Logger::log` checks the level, then calls `guard::run`. Inside the guard the record is made (the time is read there) and handed to `Sink::write`. An `Err` from the sink, a panic, and a call made while the thread is already inside the guard are counted. No lock is held. The counters are for the whole program, so a test must compare "before" and "after" and allow other tests to have added to them.
 
@@ -135,7 +137,8 @@ How the dispatch works today, for G1 and G2: `Logger::log` checks the level, the
 | 13 | `tests/util_civil.rs` | Not created. The civil-date tests (G45 to G48) are unit tests in `src/util/civil.rs`. | `util::civil` is `pub(crate)` and cannot be reached from an integration test until a sink prints a time. G2 can add line-level tests. |
 | 14 | `tests/common_check.rs` | A test file that is not in the list of 10.3. It tests `tests/common` itself. | The generator and the JSON checker are used by every package; they need tests of their own. |
 | 15 | Doc examples | The 42 code constants share one example on `codes`. Stubs have no examples yet. | See section 1. |
-| 16 | `random/os.rs` | `#[cfg(unix)] mod os_unix;` and `#[cfg(not(unix))] mod os_unsupported;` are declared in `random/mod.rs`; `os.rs` re-exports `fill` from the right one. | One way to do what 2.1 describes. |
+| 16 | `LineOptions::clock` | `Option<fn() -> SystemTime>`, `None` by default. `LineOptions::time_of(&record)` gives the sink's clock when one was set, or else the time the record carries. | The proposal names the field without a type. With a plain `fn` a sink could not tell "no clock set" from "the system clock", and `Record::time()` would never be printed. |
+| 17 | `random/os.rs` | `#[cfg(unix)] mod os_unix;` and `#[cfg(not(unix))] mod os_unsupported;` are declared in `random/mod.rs`; `os.rs` re-exports `fill` from the right one. | One way to do what 2.1 describes. |
 
 ## 5. Using `tests/common`
 

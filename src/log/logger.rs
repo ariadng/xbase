@@ -147,7 +147,7 @@ impl Logger {
             return;
         }
         let outcome = guard::run(|| {
-            let record = Record::new(level, target, message, fields, SystemTime::now());
+            let record = Record::new(level, target, message, fields, record_time());
             self.inner.sink.write(&record)
         });
         global::count(outcome);
@@ -159,6 +159,19 @@ impl Logger {
         let outcome = guard::run(|| self.inner.sink.flush());
         global::count(outcome);
     }
+}
+
+/// The time a new record carries: now.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn record_time() -> SystemTime {
+    SystemTime::now()
+}
+
+/// The time a new record carries. This target has no clock, and asking
+/// for the time would panic inside std; every record gets 1970-01-01.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+fn record_time() -> SystemTime {
+    SystemTime::UNIX_EPOCH
 }
 
 #[cfg(test)]

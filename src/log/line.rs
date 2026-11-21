@@ -31,18 +31,13 @@ pub(crate) enum LineFormat {
 pub(crate) struct LineOptions {
     /// Write the time of the record. Default `true`.
     pub(crate) timestamps: bool,
-    /// Where the time comes from when a sink needs "now" itself. The
-    /// default reads the system clock; tests set a fixed one.
-    pub(crate) clock: fn() -> SystemTime,
+    /// The clock a sink was given with `.clock(..)`, for tests. `None`
+    /// (the default) means: print the time the record carries.
+    pub(crate) clock: Option<fn() -> SystemTime>,
     /// Which keys are hidden.
     pub(crate) redact: Redact,
     /// The longest value in bytes. Default 2 048, at most 65 536.
     pub(crate) max_value_bytes: usize,
-}
-
-/// The system clock: the default of [`LineOptions::clock`].
-fn system_clock() -> SystemTime {
-    SystemTime::now()
 }
 
 impl LineOptions {
@@ -50,9 +45,18 @@ impl LineOptions {
     pub(crate) fn new() -> LineOptions {
         LineOptions {
             timestamps: true,
-            clock: system_clock,
+            clock: None,
             redact: Redact::new(),
             max_value_bytes: LOG_DEFAULT_VALUE_BYTES,
+        }
+    }
+
+    /// The time to print for a record: from the clock the sink was
+    /// given, or else the time the record carries.
+    pub(crate) fn time_of(&self, record: &Record<'_>) -> SystemTime {
+        match self.clock {
+            Some(clock) => clock(),
+            None => record.time(),
         }
     }
 
