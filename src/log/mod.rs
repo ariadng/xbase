@@ -5,24 +5,125 @@
 //! Logging: levels, records with fields, sinks, one logger for the whole
 //! program and one per thread for tests.
 //!
-//! Only the base is written so far: the levels, the value and record
-//! types, the [`Sink`] trait, and [`Logger::log`], which hands a record
-//! to its sink behind a guard. The program-wide logger, the scoped
-//! logger, the macros and the three built-in sinks are stubs with their
-//! final signatures (packages G1 and G2).
+//! # Off until turned on
 //!
-//! Rules that hold, or will hold when the stubs are written:
+//! Nothing is written until the program says so. A library that uses the
+//! macros stays silent in a program that never turns logging on, and a
+//! disabled call costs one atomic load: its arguments are not even
+//! looked at.
 //!
-//! - Nothing is written until the program turns logging on.
-//! - A log call never panics, never blocks on itself and never returns
-//!   an error. What went wrong is counted in [`stats`].
-//! - One record is exactly one line. Every string is escaped.
-//! - A [`Secret`](crate::Secret) as a field is always `[redacted]`.
-//! - With `panic = "abort"`, a panic inside a sink cannot be caught.
+//! To turn logging on, call one of these early in `main`:
 //!
-//! # Examples
+//! - [`init`]: text lines to stderr.
+//! - [`init_json`]: JSON lines to stderr.
+//! - [`set_logger`]: a [`Logger`] of your own, around a [`TextSink`], a
+//!   [`JsonSink`] or any [`Sink`] you write.
 //!
-//! A sink of your own, and a logger that writes to it:
+//! [`set_level`] changes the level later, [`clear_logger`] turns logging
+//! off again. No environment variable is read.
+//!
+//! ```
+//! use xbase::log::LevelFilter;
+//!
+//! xbase::log::init(LevelFilter::Info);
+//! xbase::info!("listening", port = 8080);
+//! xbase::debug!("not written: the level is Info");
+//! ```
+//!
+//! # Fields, not format strings
+//!
+//! The macros are [`log!`](crate::log!), [`trace!`](crate::trace!),
+//! [`debug!`](crate::debug!), [`info!`](crate::info!),
+//! [`warn!`](crate::warn!) and [`error!`](crate::error!), all at the
+//! root of the crate. A call is a message and then fields:
+//!
+//! ```
+//! # let (name, elapsed) = ("alice", 12);
+//! xbase::warn!(target: "audit", "login failed", user = name, tries = 3);
+//! xbase::debug!(format_args!("took {} ms", elapsed));
+//! ```
+//!
+//! The message is one value that prints with `{}`. It is not a format
+//! string. Data belongs in fields: a field keeps its name and its type
+//! in the output, a sink can hide it by its key, and it cannot be
+//! mistaken for another field. `format_args!` is there for the day a
+//! message needs a number in it.
+//!
+//! A field value is any type with [`ToValue`]: numbers, `bool`, `char`,
+//! text, `Option`, [`Error`](crate::Error), [`Secret`](crate::Secret).
+//! Wrap anything else in [`display`] or [`debug`].
+//!
+//! # What is kept out of a line
+//!
+//! There are three layers of redaction, and one thing none of them does.
+//!
+//! 1. A [`Secret`](crate::Secret) as a field value is always written as
+//!    `[redacted]`. The type decides it, and no setting turns it off.
+//! 2. [`redacted()`] hides one field at the place of the call.
+//! 3. The built-in sinks hide the value of every field whose key
+//!    contains a word such as `password`, `token` or `secret`. A sink
+//!    can be given more words, or told not to use the list.
+//!
+//! The message is not searched. A secret that is put into the message
+//! text is written. Keep secrets in fields, and best of all in a
+//! `Secret`.
+//!
+//! The built-in sinks also escape every string, so that one record is
+//! always exactly one line and no control character reaches a terminal.
+//! A sink of your own gets the record as it was given, not escaped and
+//! not cut: that work is then yours.
+//!
+//! # What a log call can and cannot do to the program
+//!
+//! A log call returns `()`. It does not return an error, it does not
+//! panic and it does not wait on itself:
+//!
+//! - A sink that fails is counted in [`stats`], field `write_errors`.
+//! - A sink that panics, or a message or value whose `Display` panics,
+//!   is caught and counted in `sink_panics`. The record is lost, the
+//!   caller goes on, and the next record is written as usual.
+//! - A log call made while the same thread is already inside one (a sink
+//!   that logs, a `Display` value that logs) is dropped and counted in
+//!   `reentrant_dropped`. So a sink cannot call itself for ever.
+//! - No lock is held while a sink or a value of the caller runs. A sink
+//!   may call [`set_logger`], [`clear_logger`] or [`set_level`].
+//!
+//! The limits, said plainly:
+//!
+//! - With `panic = "abort"` a panic cannot be caught by anyone. A sink
+//!   or a `Display` value that panics then ends the program.
+//! - A caught panic is not silent. Rust runs the panic hook before the
+//!   panic can be caught, and the default hook writes
+//!   `thread ... panicked at ...` to stderr. xbase does not replace the
+//!   hook, because the hook belongs to the whole program. A program
+//!   that wants silence there sets a hook of its own.
+//! - A record that is dropped is gone. The counters say how many, not
+//!   which.
+//! - The counters are for the whole program, not for one logger.
+//!
+//! # Testing code that logs
+//!
+//! Tests run side by side, so they cannot share the logger of the
+//! program. [`scoped`] gives the current thread a logger of its own
+//! until the guard is dropped, and [`MemorySink`] keeps the lines so
+//! that the test can read them:
+//!
+//! ```no_run
+//! fn code_under_test() {
+//!     xbase::info!(target: "mylib", "done", count = 2);
+//! }
+//!
+//! let sink = xbase::log::MemorySink::json();
+//! let _scope = xbase::log::scoped(xbase::log::Logger::new(sink.clone()));
+//! code_under_test();
+//! assert_eq!(sink.lines(), [r#"{"level":"info","target":"mylib","msg":"done","count":2}"#]);
+//! ```
+//!
+//! A scope is for one thread. A thread that the code under test starts
+//! logs to the logger of the program, as every thread without a scope
+//! does.
+//!
+//! # A sink of your own
 //!
 //! ```
 //! use std::sync::{Arc, Mutex};
@@ -62,7 +163,7 @@ mod text;
 mod value;
 
 #[doc(hidden)]
-pub use global::__log;
+pub use global::{__enabled, __key, __log};
 pub use global::{
     FlushGuard, Stats, clear_logger, enabled, flush, flush_guard, init, init_json, level, logger,
     set_level, set_logger, stats,

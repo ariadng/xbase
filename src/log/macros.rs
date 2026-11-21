@@ -5,28 +5,60 @@
 //! The six logging macros. They are exported at the crate root.
 //!
 //! Grammar: `[target: <expr>,] <message> [, <name> = <value>]* [,]`.
-//! The message is any value that prints with `{}`. The values are only
-//! evaluated when the level is enabled. Every path starts with `$crate`.
-//!
-//! First form only (package G1 completes and tests them).
+//! `log!` takes the level before the message. The message is any value
+//! that prints with `{}`. The target, the message and the values are
+//! only evaluated when the level is enabled. Every path starts with
+//! `$crate` or `::core`, so the macros work in any module, whatever
+//! names it has of its own. The one local name of the expansion is
+//! `__xbase_log_level`.
 
 /// Logs a record at the level given as the first argument.
 ///
+/// The form is `log!([target: <text>,] <level>, <message> [, <name> = <value>]* [,])`.
+///
+/// - The **message** is any value that prints with `{}`: a text, a
+///   `String`, `format_args!(..)`. It is not a format string: put data
+///   in fields, not into the message.
+/// - Each **field** is a name and a value of a type with
+///   [`ToValue`](crate::log::ToValue). Use
+///   [`display`](crate::log::display) or [`debug`](crate::log::debug)
+///   for other types. A [`Secret`](crate::Secret) is always written as
+///   `[redacted]`. A raw name such as `r#type` gives the key `type`.
+/// - The **target** says which part of the program logged. Without
+///   `target:` it is the path of the module the call is in.
+///
+/// The level is evaluated once. The target, the message and the values
+/// are evaluated only when the level is enabled, and borrowed, never
+/// moved. The call is an expression of type `()`; it cannot fail and it
+/// cannot panic.
+///
+/// # Examples
+///
 /// ```
-/// xbase::log!(xbase::log::Level::Info, "listening", port = 8080);
-/// xbase::log!(target: "audit", xbase::log::Level::Warn, "login failed", tries = 3);
+/// use xbase::log::Level;
+///
+/// let name = String::from("alice");
+/// xbase::log!(Level::Info, "listening", port = 8080);
+/// xbase::log!(target: "audit", Level::Warn, "login failed", user = name, tries = 3,);
+/// xbase::log!(Level::Debug, format_args!("took {} ms", 12));
+/// assert_eq!(name, "alice"); // borrowed, not moved
 /// ```
 #[macro_export]
 macro_rules! log {
     (target: $target:expr, $level:expr, $message:expr $(, $key:ident = $value:expr)* $(,)?) => {{
-        let level = $level;
-        if $crate::log::enabled(level) {
+        // The one name a macro brings in. A name in a `let` is a
+        // pattern, and a constant, a static or a unit struct of the
+        // caller with the same name would be matched in its place:
+        // hygiene covers local names only. So the name is one that
+        // nobody else has.
+        let __xbase_log_level: $crate::log::Level = $level;
+        if $crate::log::__enabled(__xbase_log_level) {
             $crate::log::__log(
-                level,
-                $target,
+                __xbase_log_level,
+                ::core::convert::AsRef::<str>::as_ref(&$target),
                 &$message,
                 &[$($crate::log::Field::new(
-                    ::core::stringify!($key),
+                    $crate::log::__key(::core::stringify!($key)),
                     $crate::log::ToValue::to_value(&$value),
                 )),*],
             );
@@ -39,8 +71,14 @@ macro_rules! log {
 
 /// Logs a record at the `Trace` level.
 ///
+/// The form is `trace!([target: <text>,] <message> [, <name> = <value>]* [,])`.
+/// See [`log!`](crate::log!) for the rules.
+///
+/// # Examples
+///
 /// ```
 /// xbase::trace!("entering the loop", round = 3);
+/// xbase::trace!(target: "net", "bytes read", count = 512usize);
 /// ```
 #[macro_export]
 macro_rules! trace {
@@ -54,8 +92,14 @@ macro_rules! trace {
 
 /// Logs a record at the `Debug` level.
 ///
+/// The form is `debug!([target: <text>,] <message> [, <name> = <value>]* [,])`.
+/// See [`log!`](crate::log!) for the rules.
+///
+/// # Examples
+///
 /// ```
 /// xbase::debug!("cache miss", key = "user:7");
+/// xbase::debug!(format_args!("took {} ms", 12));
 /// ```
 #[macro_export]
 macro_rules! debug {
@@ -69,8 +113,15 @@ macro_rules! debug {
 
 /// Logs a record at the `Info` level.
 ///
+/// The form is `info!([target: <text>,] <message> [, <name> = <value>]* [,])`.
+/// See [`log!`](crate::log!) for the rules.
+///
+/// # Examples
+///
 /// ```
-/// xbase::info!("listening", port = 8080);
+/// let addr = std::net::Ipv4Addr::LOCALHOST;
+/// xbase::info!("listening", port = 8080, addr = xbase::log::display(&addr));
+/// xbase::info!("ready");
 /// ```
 #[macro_export]
 macro_rules! info {
@@ -83,6 +134,11 @@ macro_rules! info {
 }
 
 /// Logs a record at the `Warn` level.
+///
+/// The form is `warn!([target: <text>,] <message> [, <name> = <value>]* [,])`.
+/// See [`log!`](crate::log!) for the rules.
+///
+/// # Examples
 ///
 /// ```
 /// xbase::warn!(target: "audit", "login failed", user = "alice", tries = 3);
@@ -99,9 +155,16 @@ macro_rules! warn {
 
 /// Logs a record at the `Error` level.
 ///
+/// The form is `error!([target: <text>,] <message> [, <name> = <value>]* [,])`.
+/// See [`log!`](crate::log!) for the rules.
+///
+/// # Examples
+///
 /// ```
 /// let cause = xbase::Error::internal("app.db.down", "the database is down");
-/// xbase::error!("request failed", error = cause, status = 500);
+/// let token = xbase::Secret::new(String::from("hunter2"));
+/// xbase::error!("request failed", error = cause, status = 500, token = token);
+/// // `token` is written as [redacted], whatever the sink is told
 /// ```
 #[macro_export]
 macro_rules! error {

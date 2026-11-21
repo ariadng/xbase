@@ -4,7 +4,9 @@
 
 //! The `Sink` trait and the `Logger` that hands records to a sink.
 //!
-//! This is the simplest working form (package G1 completes it).
+//! `Logger::log` is the one place where a record is made and handed to a
+//! sink. It runs behind the guard of `guard.rs`, and no lock is held
+//! while the sink or a value of the caller runs.
 
 use core::fmt;
 use std::sync::Arc;
@@ -12,7 +14,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::SystemTime;
 
 use super::global;
-use super::guard;
+use super::guard::{self, Outcome};
 use super::level::{Level, LevelFilter};
 use super::record::Record;
 use super::value::Field;
@@ -50,11 +52,52 @@ use super::value::Field;
 /// assert_eq!(WARNINGS.load(Ordering::Relaxed), 1);
 /// ```
 pub trait Sink: Send + Sync {
-    /// Writes one record. An error is counted and otherwise ignored.
+    /// Writes one record. An error is counted in
+    /// [`stats`](super::stats) and otherwise ignored.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Level, Logger, Record, Sink};
+    ///
+    /// struct Full;
+    /// impl Sink for Full {
+    ///     fn write(&self, _: &Record<'_>) -> xbase::Result<()> {
+    ///         Err(xbase::Error::internal("app.sink.full", "the disk is full"))
+    ///     }
+    /// }
+    ///
+    /// let before = xbase::log::stats().write_errors;
+    /// Logger::new(Full).log(Level::Info, "app", &"lost", &[]);
+    /// assert_eq!(xbase::log::stats().write_errors, before + 1);
+    /// ```
     fn write(&self, record: &Record<'_>) -> crate::Result<()>;
 
     /// Writes out anything the sink still holds. The default does
     /// nothing, which is right for a sink that does not buffer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::atomic::{AtomicUsize, Ordering};
+    /// use xbase::log::{Logger, Record, Sink};
+    ///
+    /// static FLUSHES: AtomicUsize = AtomicUsize::new(0);
+    ///
+    /// struct Buffered;
+    /// impl Sink for Buffered {
+    ///     fn write(&self, _: &Record<'_>) -> xbase::Result<()> {
+    ///         Ok(())
+    ///     }
+    ///     fn flush(&self) -> xbase::Result<()> {
+    ///         FLUSHES.fetch_add(1, Ordering::Relaxed);
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// Logger::new(Buffered).flush();
+    /// assert_eq!(FLUSHES.load(Ordering::Relaxed), 1);
+    /// ```
     fn flush(&self) -> crate::Result<()> {
         Ok(())
     }
@@ -98,6 +141,21 @@ struct Inner {
 
 impl Logger {
     /// A logger that writes to `sink`. The level starts at `Info`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{LevelFilter, Logger, Record, Sink};
+    ///
+    /// struct Nowhere;
+    /// impl Sink for Nowhere {
+    ///     fn write(&self, _: &Record<'_>) -> xbase::Result<()> {
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// assert_eq!(Logger::new(Nowhere).level(), LevelFilter::Info);
+    /// ```
     pub fn new(sink: impl Sink + 'static) -> Logger {
         Logger {
             inner: Arc::new(Inner {
@@ -109,6 +167,23 @@ impl Logger {
 
     /// Sets the level and returns the logger, for use right after
     /// [`new`](Logger::new).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Level, LevelFilter, Logger, Record, Sink};
+    ///
+    /// struct Nowhere;
+    /// impl Sink for Nowhere {
+    ///     fn write(&self, _: &Record<'_>) -> xbase::Result<()> {
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let logger = Logger::new(Nowhere).with_level(LevelFilter::Debug);
+    /// assert!(logger.enabled(Level::Debug));
+    /// assert!(!logger.enabled(Level::Trace));
+    /// ```
     #[must_use]
     pub fn with_level(self, level: LevelFilter) -> Logger {
         self.set_level(level);
@@ -116,26 +191,120 @@ impl Logger {
     }
 
     /// The lowest level this logger lets through.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{LevelFilter, Logger, Record, Sink};
+    ///
+    /// struct Nowhere;
+    /// impl Sink for Nowhere {
+    ///     fn write(&self, _: &Record<'_>) -> xbase::Result<()> {
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let logger = Logger::new(Nowhere).with_level(LevelFilter::Off);
+    /// assert_eq!(logger.level(), LevelFilter::Off);
+    /// ```
     pub fn level(&self) -> LevelFilter {
         LevelFilter::from_number(self.inner.level.load(Ordering::Relaxed))
     }
 
-    /// Changes the level, for this logger and all its clones.
+    /// Changes the level, for this logger and all its clones. When this
+    /// logger is the logger of the program, this is the same as
+    /// [`log::set_level`](super::set_level).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Level, LevelFilter, Logger, Record, Sink};
+    ///
+    /// struct Nowhere;
+    /// impl Sink for Nowhere {
+    ///     fn write(&self, _: &Record<'_>) -> xbase::Result<()> {
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let logger = Logger::new(Nowhere);
+    /// let clone = logger.clone();
+    /// logger.set_level(LevelFilter::Error);
+    /// assert_eq!(clone.level(), LevelFilter::Error);
+    /// assert!(!clone.enabled(Level::Warn));
+    /// ```
     pub fn set_level(&self, level: LevelFilter) {
+        self.store_level(level);
+        // This logger may be the logger of the program: the fast level
+        // that `log::enabled` reads must follow.
+        global::refresh();
+    }
+
+    /// Stores the level and nothing more. For `global`, which holds its
+    /// lock while it calls this.
+    pub(super) fn store_level(&self, level: LevelFilter) {
         self.inner.level.store(level.number(), Ordering::Relaxed);
     }
 
     /// True when a record of `level` would be written.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Level, Logger, Record, Sink};
+    ///
+    /// struct Nowhere;
+    /// impl Sink for Nowhere {
+    ///     fn write(&self, _: &Record<'_>) -> xbase::Result<()> {
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let logger = Logger::new(Nowhere);
+    /// assert!(logger.enabled(Level::Info));
+    /// assert!(logger.enabled(Level::Error));
+    /// assert!(!logger.enabled(Level::Debug));
+    /// ```
     pub fn enabled(&self, level: Level) -> bool {
         self.level().passes(level)
     }
 
     /// Hands one record to the sink, when the level lets it through.
+    /// When it does not, the message is not formatted and the sink is
+    /// not called.
     ///
     /// This never panics and never returns an error. A sink that fails,
     /// a sink or a message that panics, and a log call made while this
     /// thread is already inside one, are each counted in
     /// [`stats`](super::stats).
+    ///
+    /// The macros are the usual way to log. This method is for code
+    /// that holds a logger of its own.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Mutex;
+    /// use xbase::log::{Field, Level, Logger, Record, Sink, ToValue};
+    ///
+    /// static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    ///
+    /// struct Keys;
+    /// impl Sink for Keys {
+    ///     fn write(&self, record: &Record<'_>) -> xbase::Result<()> {
+    ///         let keys: Vec<&str> = record.fields().iter().map(|f| f.key()).collect();
+    ///         let line = format!("{} [{}]", record.message(), keys.join(","));
+    ///         SEEN.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let logger = Logger::new(Keys);
+    /// let fields = [Field::new("user", "alice".to_value()), Field::new("tries", 3.to_value())];
+    /// logger.log(Level::Warn, "audit", &"login failed", &fields);
+    /// logger.log(Level::Trace, "audit", &"below the level", &[]);
+    /// assert_eq!(*SEEN.lock().unwrap(), ["login failed [user,tries]"]);
+    /// ```
     pub fn log(
         &self,
         level: Level,
@@ -154,10 +323,47 @@ impl Logger {
     }
 
     /// Asks the sink to write out anything it still holds. Failures are
-    /// counted, as in [`log`](Logger::log).
+    /// counted, as in [`log`](Logger::log). A flush asked for from
+    /// inside a sink is skipped and counted as a dropped call.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xbase::log::{Logger, Record, Sink};
+    ///
+    /// struct Stuck;
+    /// impl Sink for Stuck {
+    ///     fn write(&self, _: &Record<'_>) -> xbase::Result<()> {
+    ///         Ok(())
+    ///     }
+    ///     fn flush(&self) -> xbase::Result<()> {
+    ///         Err(xbase::Error::internal("app.sink.stuck", "cannot flush"))
+    ///     }
+    /// }
+    ///
+    /// let before = xbase::log::stats().write_errors;
+    /// Logger::new(Stuck).flush(); // returns nothing; the failure is counted
+    /// assert_eq!(xbase::log::stats().write_errors, before + 1);
+    /// ```
     pub fn flush(&self) {
         let outcome = guard::run(|| self.inner.sink.flush());
         global::count(outcome);
+    }
+
+    /// Drops this handle behind the guard. When it is the last handle,
+    /// the sink is dropped here, and a sink of the caller may do
+    /// anything when it is dropped, also fail. That must not reach the
+    /// code that logged.
+    pub(super) fn discard(self) {
+        let outcome = guard::run(move || {
+            drop(self);
+            Ok(())
+        });
+        // When the guard did not run the work, this thread is inside
+        // another guarded call, which catches what the drop may do.
+        if outcome == Outcome::SinkPanic {
+            global::count(outcome);
+        }
     }
 }
 
@@ -236,7 +442,7 @@ mod tests {
 
     #[test]
     fn empty_parts_are_fine() {
-        // The logger's side of catalogue item G44; the sinks pin the line.
+        // G44: the logger's side; the sinks pin the line.
         let keep = Keep::default();
         Logger::new(keep.clone()).log(Level::Info, "", &"", &[]);
         assert_eq!(keep.lines(), ["INFO  "]);
@@ -404,5 +610,27 @@ mod tests {
             thread.join().unwrap();
         }
         assert_eq!(keep.lines().len(), 1_600);
+    }
+
+    #[test]
+    fn a_sink_that_fails_when_dropped_is_caught() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("the sink broke when dropped");
+            }
+        }
+        impl Sink for Bomb {
+            fn write(&self, _: &Record<'_>) -> crate::Result<()> {
+                Ok(())
+            }
+        }
+        let logger = Logger::new(Bomb);
+        let clone = logger.clone();
+        let before = global::stats().sink_panics;
+        clone.discard();
+        assert_eq!(logger.level(), LevelFilter::Info);
+        logger.discard();
+        assert!(global::stats().sink_panics > before);
     }
 }

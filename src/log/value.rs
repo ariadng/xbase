@@ -228,10 +228,32 @@ impl ToValue for Value<'_> {
 }
 
 /// A value that is written with its `Display` text. Made by [`display`].
+///
+/// # Examples
+///
+/// ```
+/// use xbase::log::{DisplayValue, ToValue, Value, display};
+///
+/// let addr = std::net::Ipv4Addr::LOCALHOST;
+/// let shown: DisplayValue<'_> = display(&addr);
+/// assert!(matches!(shown.to_value(), Value::Display(_)));
+/// xbase::info!("listening", addr = shown);
+/// ```
 #[derive(Clone, Copy)]
 pub struct DisplayValue<'a>(&'a dyn fmt::Display);
 
 /// A value that is written with its `Debug` text. Made by [`debug`].
+///
+/// # Examples
+///
+/// ```
+/// use xbase::log::{DebugValue, ToValue, Value, debug};
+///
+/// let list = vec![1, 2, 3];
+/// let shown: DebugValue<'_> = debug(&list);
+/// assert!(matches!(shown.to_value(), Value::Debug(_)));
+/// xbase::info!("loaded", ids = shown);
+/// ```
 #[derive(Clone, Copy)]
 pub struct DebugValue<'a>(&'a dyn fmt::Debug);
 

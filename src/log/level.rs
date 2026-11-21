@@ -61,10 +61,11 @@ impl Level {
     }
 }
 
-/// The same text as [`Level::as_str`].
+/// The same text as [`Level::as_str`]. A width is honoured:
+/// `format!("{:5}", Level::Warn)` is `"WARN "`.
 impl fmt::Display for Level {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.pad(self.as_str())
     }
 }
 
@@ -74,7 +75,23 @@ fn invalid_level() -> Error {
 }
 
 /// Reads one of the five names, in any ASCII case. Nothing else: no
-/// white space, no other spellings such as `warning`.
+/// white space, no other spellings such as `warning`, and not `off`,
+/// which only a [`LevelFilter`] can be.
+///
+/// The error has the code `xbase.log.invalid_level` and does not repeat
+/// the text it was given.
+///
+/// # Examples
+///
+/// ```
+/// use xbase::log::Level;
+///
+/// assert_eq!("warn".parse::<Level>()?, Level::Warn);
+/// assert_eq!("WARN".parse::<Level>()?, Level::Warn);
+/// let error = "warning".parse::<Level>().unwrap_err();
+/// assert!(error.has_code("xbase.log.invalid_level"));
+/// # Ok::<(), xbase::Error>(())
+/// ```
 impl FromStr for Level {
     type Err = Error;
 
@@ -94,6 +111,8 @@ impl FromStr for Level {
 }
 
 /// The lowest level a logger lets through, or `Off` for nothing.
+///
+/// The order is the order of the levels, with `Off` above them all.
 ///
 /// # Examples
 ///
@@ -153,7 +172,19 @@ impl From<Level> for LevelFilter {
     }
 }
 
-/// Reads one of the five level names or `off`, in any ASCII case.
+/// Reads one of the five level names or `off`, in any ASCII case. The
+/// error is the one of [`Level`].
+///
+/// # Examples
+///
+/// ```
+/// use xbase::log::LevelFilter;
+///
+/// assert_eq!("Off".parse::<LevelFilter>()?, LevelFilter::Off);
+/// assert_eq!("trace".parse::<LevelFilter>()?, LevelFilter::Trace);
+/// assert!("none".parse::<LevelFilter>().is_err());
+/// # Ok::<(), xbase::Error>(())
+/// ```
 impl FromStr for LevelFilter {
     type Err = Error;
 
