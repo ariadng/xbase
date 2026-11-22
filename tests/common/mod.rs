@@ -84,45 +84,70 @@ pub const HOSTILE_CHARS: &[char] = &[
 ];
 
 /// The first character of `text` that belongs to the escape set of the
-/// plan (proposal 5.7, "Log injection"), or `None` when there is none.
+/// library, or `None` when there is none.
 ///
-/// The set: C0 controls, DEL, C1 controls, U+2028, U+2029, the direction
-/// controls (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to
-/// U+2069), invisible characters (U+200B to U+200D, U+2060, U+FEFF,
-/// U+FFF9 to U+FFFB) and the tag block (U+E0000 to U+E007F); and the
-/// characters the orchestrator added to the proposal's list: U+00AD,
-/// U+034F, U+115F, U+1160, U+17B4, U+17B5, U+180B to U+180F, U+2061 to
-/// U+2064, U+206A to U+206F, U+3164, U+FFA0. Variation selectors are
-/// not in the set, on purpose: emoji need them.
+/// The set (ranges of Unicode 16.0): the controls; the format
+/// characters; the line and paragraph separators; every space but
+/// U+0020; the variation selectors and every other code point that is
+/// "default ignorable"; the non-characters; the blank Braille pattern
+/// U+2800. `src/util/escape.rs` lists them one by one.
 ///
-/// This is a copy of the set in `src/util/escape.rs`, kept by hand. A
-/// test in `tests/common_check.rs` compares it, for every scalar value,
-/// with the ranges written out a third time.
+/// This is a copy of the set in `src/util/escape.rs`, kept by hand and
+/// written in another way (as tests on the code point, not as one
+/// `matches!`). A test in `tests/common_check.rs` compares it, for
+/// every scalar value, with the ranges written out a third time.
 pub fn first_unsafe_char(text: &str) -> Option<char> {
     text.chars().find(|&c| {
         let cp = u32::from(c);
+        // Controls.
         cp <= 0x1F
             || (0x7F..=0x9F).contains(&cp)
+            // Line and paragraph separators.
             || cp == 0x2028
             || cp == 0x2029
-            || cp == 0x061C
-            || cp == 0x200E
-            || cp == 0x200F
-            || (0x202A..=0x202E).contains(&cp)
-            || (0x2066..=0x2069).contains(&cp)
-            || (0x200B..=0x200D).contains(&cp)
-            || (0x2060..=0x2064).contains(&cp)
-            || (0x206A..=0x206F).contains(&cp)
+            // Spaces that are not U+0020.
+            || cp == 0x00A0
+            || cp == 0x1680
+            || (0x2000..=0x200A).contains(&cp)
+            || cp == 0x202F
+            || cp == 0x205F
+            || cp == 0x3000
+            // Format characters.
             || cp == 0x00AD
-            || cp == 0x034F
-            || (0x115F..=0x1160).contains(&cp)
-            || (0x17B4..=0x17B5).contains(&cp)
-            || (0x180B..=0x180F).contains(&cp)
-            || cp == 0x3164
-            || cp == 0xFFA0
+            || (0x0600..=0x0605).contains(&cp)
+            || cp == 0x061C
+            || cp == 0x06DD
+            || cp == 0x070F
+            || cp == 0x0890
+            || cp == 0x0891
+            || cp == 0x08E2
+            || (0x200B..=0x200F).contains(&cp)
+            || (0x202A..=0x202E).contains(&cp)
+            || (0x2060..=0x206F).contains(&cp)
             || cp == 0xFEFF
             || (0xFFF9..=0xFFFB).contains(&cp)
-            || (0xE0000..=0xE007F).contains(&cp)
+            || cp == 0x110BD
+            || cp == 0x110CD
+            || (0x13430..=0x1343F).contains(&cp)
+            || (0x1BCA0..=0x1BCA3).contains(&cp)
+            || (0x1D173..=0x1D17A).contains(&cp)
+            // Variation selectors, fillers and the rest of what a
+            // renderer leaves out.
+            || cp == 0x034F
+            || cp == 0x115F
+            || cp == 0x1160
+            || cp == 0x17B4
+            || cp == 0x17B5
+            || (0x180B..=0x180F).contains(&cp)
+            || cp == 0x2800
+            || cp == 0x3164
+            || (0xFE00..=0xFE0F).contains(&cp)
+            || cp == 0xFFA0
+            || (0xFFF0..=0xFFF8).contains(&cp)
+            || (0xE0000..=0xE0FFF).contains(&cp)
+            // Non-characters.
+            || (0xFDD0..=0xFDEF).contains(&cp)
+            || cp % 0x1_0000 >= 0xFFFE
     })
 }
 

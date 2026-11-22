@@ -128,13 +128,21 @@ fn the_unsafe_set_is_found() {
         0x00u32, 0x1F, 0x7F, 0x80, 0x9F, 0x61C, 0x200B, 0x200F, 0x2028, 0x202E, 0x2060, 0x2066,
         0x2069, 0xAD, 0x34F, 0x2061, 0x2064, 0x206A, 0x206F, 0x3164, 0xFFA0, 0xFEFF, 0xFFF9,
         0xFFFB, 0xE0000, 0xE007F,
+        // Added for defect D4 of the edge-case audit.
+        0xA0, 0x600, 0x605, 0x6DD, 0x70F, 0x890, 0x891, 0x8E2, 0x1680, 0x2000, 0x200A, 0x202F,
+        0x205F, 0x2065, 0x2800, 0x3000, 0xFDD0, 0xFDEF, 0xFE00, 0xFE0F, 0xFFF0, 0xFFF8, 0xFFFE,
+        0xFFFF, 0x110BD, 0x110CD, 0x13430, 0x1343F, 0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A, 0x1FFFE,
+        0xDFFFF, 0xE0080, 0xE0100, 0xE01EF, 0xE0FFF, 0x10FFFE, 0x10FFFF,
     ] {
         let c = char::from_u32(cp).unwrap();
         assert_eq!(first_unsafe_char(&c.to_string()), Some(c), "U+{cp:04X}");
     }
     for cp in [
-        0x20u32, 0x7E, 0xA0, 0x61B, 0x61D, 0x200A, 0x2010, 0x2027, 0x202F, 0x205F, 0x2065, 0xFEFE,
-        0xFFF8, 0xFFFC, 0xDFFFF, 0xE0080,
+        0x20u32, 0x7E, 0xA1, 0x5FF, 0x606, 0x61B, 0x61D, 0x6DC, 0x6DE, 0x88F, 0x892, 0x167F,
+        0x1681, 0x1FFF, 0x2010, 0x2027, 0x2030, 0x205E, 0x2070, 0x27FF, 0x2801, 0x2FFF, 0x3001,
+        0xE000, 0xF8FF, 0xFDCF, 0xFDF0, 0xFDFF, 0xFE10, 0xFEFE, 0xFF00, 0xFFEF, 0xFFFC, 0xFFFD,
+        0x10000, 0x110BC, 0x110BE, 0x1342F, 0x13440, 0x1BC9F, 0x1BCA4, 0x1D172, 0x1D17B, 0x1FFFD,
+        0xDFFFD, 0xE1000, 0xF0000, 0x10FFFD,
     ] {
         let c = char::from_u32(cp).unwrap();
         assert_eq!(first_unsafe_char(&c.to_string()), None, "U+{cp:04X}");
@@ -332,7 +340,8 @@ fn the_copy_of_the_escape_set_is_the_documented_one() {
     // Finding B14 of the wave 1 review: the copy in `tests/common` is
     // kept in step with `src/util/escape.rs` by hand. Here are the
     // ranges a third time, as the header of that file lists them, and
-    // every scalar value is asked.
+    // every scalar value is asked. Defect D4 of the edge-case audit
+    // widened the set; the ranges are those of Unicode 16.0.
     const RANGES: &[(u32, u32)] = &[
         // Proposal 5.7.
         (0x0000, 0x001F),
@@ -348,7 +357,7 @@ fn the_copy_of_the_escape_set_is_the_documented_one() {
         (0xFEFF, 0xFEFF),
         (0xFFF9, 0xFFFB),
         (0xE0000, 0xE007F),
-        // Added by the orchestrator.
+        // Added by the orchestrator after the wave 1 review.
         (0x00AD, 0x00AD),
         (0x034F, 0x034F),
         (0x115F, 0x1160),
@@ -358,26 +367,62 @@ fn the_copy_of_the_escape_set_is_the_documented_one() {
         (0x206A, 0x206F),
         (0x3164, 0x3164),
         (0xFFA0, 0xFFA0),
+        // Added for defect D4. The rest of the format characters.
+        (0x0600, 0x0605),
+        (0x06DD, 0x06DD),
+        (0x070F, 0x070F),
+        (0x0890, 0x0891),
+        (0x08E2, 0x08E2),
+        (0x110BD, 0x110BD),
+        (0x110CD, 0x110CD),
+        (0x13430, 0x1343F),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        // The variation selectors.
+        (0xFE00, 0xFE0F),
+        (0xE0100, 0xE01EF),
+        // The spaces that are not U+0020.
+        (0x00A0, 0x00A0),
+        (0x1680, 0x1680),
+        (0x2000, 0x200A),
+        (0x202F, 0x202F),
+        (0x205F, 0x205F),
+        (0x3000, 0x3000),
+        // The non-characters of the first plane; the other planes are
+        // handled below.
+        (0xFDD0, 0xFDEF),
+        // Reserved code points that a renderer leaves out, and the
+        // blank Braille pattern.
+        (0x2065, 0x2065),
+        (0xFFF0, 0xFFF8),
+        (0xE0080, 0xE00FF),
+        (0xE01F0, 0xE0FFF),
+        (0x2800, 0x2800),
     ];
     let mut in_set = 0;
     for code in 0..=0x10_FFFFu32 {
         let Some(c) = char::from_u32(code) else {
             continue;
         };
-        let listed = RANGES
-            .iter()
-            .any(|&(low, high)| (low..=high).contains(&code));
+        // The last two code points of each of the 17 planes.
+        let non_character = code & 0xFFFF >= 0xFFFE;
+        let listed = non_character
+            || RANGES
+                .iter()
+                .any(|&(low, high)| (low..=high).contains(&code));
         let found = first_unsafe_char(c.encode_utf8(&mut [0u8; 4])).is_some();
         assert_eq!(found, listed, "U+{code:04X}");
         in_set += usize::from(listed);
     }
-    // 215 of the proposal and 23 that were added.
-    assert_eq!(in_set, 215 + 23);
-    // Deliberately not in the set: the variation selectors.
-    for code in (0xFE00..=0xFE0Fu32).chain(0xE0100..=0xE01EF) {
-        let c = char::from_u32(code).unwrap();
-        assert_eq!(first_unsafe_char(&c.to_string()), None, "U+{code:04X}");
-    }
+    // 215 of the proposal, 23 added after the wave 1 review, and the
+    // characters added for defect D4, group by group.
+    let d4 = 6 + 1 + 1 + 2 + 1 + 1 + 1 + 16 + 4 + 8 // format
+        + 16 + 240 // variation selectors
+        + 1 + 1 + 11 + 1 + 1 + 1 // spaces
+        + 32 + 34 // non-characters
+        + 1 + 9 + 128 + 3_600 // reserved
+        + 1; // Braille
+    assert_eq!(in_set, 215 + 23 + d4);
     // The library escapes exactly this set: what it prints for each
     // character either holds the character or does not.
     for code in 0..=0x10_FFFFu32 {
