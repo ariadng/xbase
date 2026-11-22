@@ -2,6 +2,8 @@
 
 Notes from package F0 for the agents that build on it. Read this after `PLAN.md` and the proposal. Where this file and the proposal differ, the code is as this file says; the orchestrator decides whether that stays.
 
+This file was written when the foundation landed and was brought up to date after each fix round. Section 8 says what the final fix round changed in the things described here. The full record of differences from the plan is [`deviations.md`](deviations.md).
+
 ## 1. What is real and what is a stub
 
 **Real, with tests:** all of `error`; `limits`; `util` (`escape`, `civil`, `clock`, `alphabet`, `alloc`, `stub()`); `ct`; `secret`; `padding`; the crate attributes; the check script and its self-test; `tests/common`.
@@ -37,16 +39,18 @@ bash tools/check.sh              # everything; about 25 seconds
 bash tools/check.sh --no-cargo   # the rule checks only; about 1 second
 bash tools/check.sh --verbose    # also lists stubs per file and every catalogue ID without a test
 bash tools/check.sh --release    # stubs, SKELETON lines and unnamed catalogue IDs fail; runs the self-test
-bash tools/check-selftest.sh -v  # 213 cases at the time of writing; several minutes
+bash tools/check-selftest.sh -v  # 265 cases after the final fix round; about five minutes
 ```
 
 Day to day the last line must be `check.sh: all checks passed`. Stubs, `SKELETON` lines and catalogue items of other packages are `info` lines, not failures.
 
 ### Rules of the script that you will meet
 
-This list was brought up to date after the fix rounds (review findings C1 to C15 of [`../review/wave1-errors-logging.md`](../review/wave1-errors-logging.md)). The self-test has 213 cases at the time of writing.
+This list was brought up to date after the fix rounds (review findings C1 to C15 of [`../review/wave1-errors-logging.md`](../review/wave1-errors-logging.md), and finding S6 of the final security review). The self-test has 265 cases.
 
-- **Words are matched in strings too.** These words fail anywhere in library code (outside comments and test modules): `unsafe`, `unwrap`, `expect`, `panic`, `todo`, `unimplemented`, `unreachable`, `assert` (and `debug_assert`, `_eq`, `_ne`), `process`, `exit`, `abort`, `include`, `env`, `option_env`, `stdin`, `print`, `println`, `eprint`, `eprintln`, `dbg`, `sleep`, `park`, `park_timeout`, `wait_timeout`, `wait_timeout_while`, `yield_now`, `handle_alloc_error`, `static mut`, `RandomState`, `DefaultHasher`, `HashMap`, `HashSet`, `BuildHasher`, `BuildHasherDefault`, `hasher`, `build_hasher`, `net`, `Instant`. So an error message cannot say "the process" or "not expected"; reword it. `unwrap_or`, `unwrap_or_default`, `expected` and the like are fine (word borders). Doc comments are comments: examples may use any word.
+- **Words are matched in strings too.** These words fail anywhere in library code (outside comments and test modules): `unsafe`, `unwrap`, `expect`, `panic`, `todo`, `unimplemented`, `unreachable`, `assert` (and `debug_assert`, `_eq`, `_ne`), `process`, `exit`, `abort`, `include`, `env`, `option_env`, `stdin`, `print`, `println`, `eprint`, `eprintln`, `dbg`, `sleep`, `park`, `park_timeout`, `wait_timeout`, `wait_timeout_while`, `yield_now`, `handle_alloc_error`, `static mut`, `RandomState`, `DefaultHasher`, `HashMap`, `HashSet`, `BuildHasher`, `BuildHasherDefault`, `hasher`, `build_hasher`, `net`, `Instant`, `backtrace`, `Backtrace`, `available_parallelism`, `thread`, `spawn`. So an error message cannot say "the process" or "not expected"; reword it. `unwrap_or`, `unwrap_or_default`, `expected`, `thread_local` and the like are fine (word borders). Doc comments are comments to these rules.
+- **Doc examples are code.** `cargo test` runs them, hidden `# ` lines included, so the script reads every line inside a code fence of a doc comment and refuses there: `unsafe`; `process`, `Command`, `exit`, `abort`; `net` and the socket types (the address type `std::net::Ipv4Addr` is let through); `env`, `option_env`; `fs`, `File`, `OpenOptions`, `Path`, `PathBuf`, `read_dir`, `include`; `stdin`, `sleep`, `thread`, `spawn`, backtraces, `available_parallelism`. A fence marked `text` is not code.
+- **Tests:** no socket, no write to the file system, no `unsafe`; a child program only in `tests/random.rs`.
 - **Words allowed in one place:** `fs`, `Path`, `PathBuf`, `exists`, `try_exists`, `metadata`, `symlink_metadata`, `read_dir`, `read_link`, `canonicalize`, `is_file`, `is_dir`, `is_symlink` only in `random/os_unix.rs`; `SystemTime`, `UNIX_EPOCH` and `elapsed` only in `util/clock.rs`, `util/civil.rs` and `log/`; the word `now` only in `util/clock.rs` and `log/`; `catch_unwind` and `AssertUnwindSafe` only in `log/guard.rs`; `black_box` only in `ct.rs` and `secret.rs`; `stderr`, `stdout` only in `log/text.rs` and `log/json.rs` (in `log/global.rs` exactly `TextSink::stderr()`, `JsonSink::stderr()` and the two `stdout()` forms are let through). The ID fix round adds one more: the single line `std::process::id()` in `uuid/v7.rs`.
 - **No block comments** (`/* */`) in library code, and no `#[path]` attribute or `path = "..."`.
 - **Strings:** a string literal may run over a line end, but no line inside it may start like a `//` comment or like `#[cfg`, and no string may still be open where the library code of a file ends.
@@ -62,7 +66,7 @@ This list was brought up to date after the fix rounds (review findings C1 to C15
 - **Clippy runs for four targets:** the host with `--all-targets`, and the library alone for `x86_64-pc-windows-msvc`, `aarch64-apple-darwin` and `wasm32-unknown-unknown`, each with warnings denied. So code behind a `#[cfg]` is linted too.
 - **The doc step** hands `RUSTDOCFLAGS="-D warnings"` to cargo with `env`.
 - **Licence header:** the three lines and a blank fourth line, on every `.rs` file in `src/`, `tests/`, `tools/`.
-- **Catalogue IDs:** a test names an item with a comment that **starts** with the ID: `// B8`, `// B8, B9`, `// B8 and B9`, `// B8: trailing bits`. An ID later in a comment (`// see B8`) does not count, and neither does one after a string on the same line. Put the comment on its own line inside the test.
+- **Catalogue IDs** are read from two files: section 7 of `proposal.md` and the tables of [`catalogue-additions.md`](catalogue-additions.md) (a row whose first cell is an ID). A test names an item with a comment that **starts** with the ID: `// B8`, `// B8, B9`, `// B8 and B9`, `// B8: trailing bits`. An ID later in a comment (`// see B8`) does not count, and neither does one after a string on the same line. Put the comment on its own line inside the test.
 
 ## 3. Internal signatures you can rely on
 
@@ -73,7 +77,7 @@ pub(crate) fn util::internal(what: &'static str) -> Error;       // use where ot
 pub(crate) fn util::u64_from_usize(value: usize) -> u64;
 
 // util::escape — the one escaper
-pub(crate) fn is_unsafe_char(c: char) -> bool;                   // the set of proposal 5.7; NOT `\` and `"`
+pub(crate) fn is_unsafe_char(c: char) -> bool;                   // the escape set (wider than proposal 5.7, see section 8); NOT `\` and `"`
 pub(crate) enum Form { Plain, Text, Json }
 pub(crate) fn write_escaped(out: &mut impl fmt::Write, s: &str, form: Form) -> fmt::Result;
 pub(crate) fn write_plain_escaped(out: &mut impl fmt::Write, s: &str) -> fmt::Result;  // errors: unsafe set and `\`
@@ -118,7 +122,7 @@ pub(crate) struct line::LineOptions { timestamps: bool, clock: Option<fn() -> Sy
 pub(crate) fn LineOptions::{new, time_of, set_max_value_bytes, add_redacted_words};   // time_of(&record): the sink's clock, or else record.time()
 pub(crate) enum line::LineFormat { Text, Json }
 pub(crate) fn line::build_line(format: LineFormat, options: &LineOptions, record: &Record<'_>) -> Result<String>;  // stub
-pub(crate) struct redact::Redact { use_defaults: bool, extra_words: Vec<String> }   // hides(&self, key) is a stub
+pub(crate) struct redact::Redact { use_defaults: bool, .. }   // new(), add_word(&mut self, word), hides(&self, key)
 pub(crate) const redact::DEFAULT_REDACTED_WORDS: [&str; 11];
 #[doc(hidden)] pub fn log::__log(level, target, message, fields);   // what the macros call; G1 writes its body
 ```
@@ -175,7 +179,7 @@ Nothing was changed in the catalogue. These points are for the orchestrator.
 3. **S7** asks to read the buffer back "through `resize`". `resize` writes zeros itself, so that step proves nothing alone. A unit test in `src/secret.rs` reads the whole buffer before anything is written again; the integration test does what S7 says and points there.
 4. **S13** is covered at the level of the type (`Secret::to_value()` is `Value::Redacted`). The lines themselves are G26, in G2.
 5. **G45 to G48** are unit tests (row 13).
-6. **Possible gap in the escape set of 5.7.** Some invisible or layout characters are not in it: U+00AD (soft hyphen), U+034F, U+115F, U+1160, U+180E, U+2061 to U+2064, U+3164, U+FFA0, the variation selectors (U+FE00 to U+FE0F, U+E0100 to U+E01EF), and U+1D173 to U+1D17A. None of them can break a line or change direction, so they are not a way to inject a record; they can hide text from a reader. `is_unsafe_char` follows the proposal exactly. Adding them is a one-line change plus the unit test table in `util/escape.rs` and `first_unsafe_char` in `tests/common`.
+6. **Possible gap in the escape set of 5.7** (closed: the set was widened after the wave 1 review and again after the edge-case audit, see section 8). Some invisible or layout characters are not in it: U+00AD (soft hyphen), U+034F, U+115F, U+1160, U+180E, U+2061 to U+2064, U+3164, U+FFA0, the variation selectors (U+FE00 to U+FE0F, U+E0100 to U+E01EF), and U+1D173 to U+1D17A. None of them can break a line or change direction, so they are not a way to inject a record; they can hide text from a reader. `is_unsafe_char` follows the proposal exactly. Adding them is a one-line change plus the unit test table in `util/escape.rs` and `first_unsafe_char` in `tests/common`.
 7. **Possible gap in the logging promise.** When a sink or a message panics, the panic is caught and counted, but Rust's default panic hook has already written `thread ... panicked at ...` to stderr. xbase cannot stop that without replacing the hook of the whole program, which it must not do. G24 and G37 pass as written; the documents should say that the hook still prints.
 8. **Missing item: frames past the cap and attributes.** No catalogue item says what happens to `bad_code` when 16 attributes are then added. Today `bad_code` takes one of the 16 places.
 9. **Missing item: `Context` on a `Result` whose error is already an `Error` with 32 frames.** It behaves as E5 (covered by the same code path, not by its own test).
@@ -187,3 +191,17 @@ Nothing was changed in the catalogue. These points are for the orchestrator.
 - `ct::eq` was not looked at as machine code. That is the work of the security review (S1).
 - The macros are a first form. G1 owns them and tests hygiene, temporaries and the grammar (G51 to G55).
 - The self-test's release cases for stubs pass partly because the tree still has stubs of its own. When the stub count reaches zero they prove more; nothing needs changing.
+
+## 8. After the final fix round
+
+What changed in the things this file describes. The reasons are in [`deviations.md`](deviations.md), section 12, and the tests in [`../review/final-fixes.md`](../review/final-fixes.md).
+
+- **The escape set** (`util::escape::is_unsafe_char`) is every control, format and invisible character, the variation selectors, every space but U+0020, the non-characters and U+2800, as of Unicode 16.0. The set is written out four times, each in another way, and the copies are compared for every scalar value: in `src/util/escape.rs` (the function and the table of its unit test), in `tests/common` (`first_unsafe_char`), in `tests/common_check.rs` and in `tests/log_sweep.rs`. Change all of them together.
+- **`util::escape`** no longer has `write_json_escaped` and `escaped`; `escaped_len(c, form)` gives the bytes a character takes in a line. **`util::stub`** and **`util::alphabet::select`** are gone.
+- **`limits.rs`** has three more constants: `LOG_REDACT_KEY_BYTES` (1 024), `ID_CLOCK_BACK_MILLIS` (10 000), and `LOG_MAX_WRITE_INTERRUPTS`, which is `RANDOM_MAX_INTERRUPTS` (1 024 retries; the 1 025th interrupted call in a row is the error).
+- **`log/line.rs`:** the writer of a sink is `SharedWriter`, a lock around the writer and a note that says whether the last write may have ended inside a line. `write_record` writes a line break first when the note is set. `Capped`, the writer every untrusted text goes through, also knows how much room the line has, and cuts a text to it. `write_line` writes the fields in two rounds.
+- **`log/redact.rs`:** `Redact::hides` reads at most 1 024 bytes of a key and folds it to `a-z0-9` in a buffer on the stack.
+- **`error`:** `with_source` takes an `Error` out of `Box`, `Arc` and `io::Error` (`into_cause`); `with_plain_source` and `with_error_as_message` are the crate-internal forms.
+- **The generators** keep one more number, the largest clock reading they were given.
+- **Tests:** `tests/log_fresh.rs` is a test program with one test, on purpose; do not add a second test to it. `tests/random.rs` starts itself again as a child program for two tests (no free file descriptor; standard streams closed). `tests/secret.rs` reads `/proc/self/mem` to see a wiped buffer.
+- **Counts after the round:** 1 127 tests (229 unit tests, 620 integration tests in 31 files, 278 doc examples) and 10 slow ones; 303 catalogue items (231 of the proposal, 72 added); 265 self-test cases.
