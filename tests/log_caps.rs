@@ -2223,6 +2223,9 @@ fn a_sink_that_forwards_records() {
 // The largest value cap (edge-case audit, G76, defect D2)
 // ---------------------------------------------------------------------
 
+// The two numbers of the audit stand on the two sides of what fits.
+const _: () = assert!(65_400 < FIELD_LIMIT - 50 && 65_450 > FIELD_LIMIT - 50);
+
 #[test]
 fn a_value_at_the_largest_cap_is_cut_and_not_left_out() {
     // G76 (a new item; see docs/plan/catalogue-additions.md)
@@ -2256,5 +2259,4 @@ fn a_value_at_the_largest_cap_is_cut_and_not_left_out() {
         assert!(line.matches('Q').count() >= length.min(65_400), "{length}");
         assert!(line.len() <= FIELD_LIMIT + 1);
     }
-    assert!(65_400 < FIELD_LIMIT - 50 && 65_450 > FIELD_LIMIT - 50);
 }
