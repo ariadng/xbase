@@ -34,8 +34,14 @@
 //!   half-decoded secret stays in it. [`Base32::encode_into`] writes
 //!   nothing into a buffer that is too small.
 //! - Lengths are computed with checked arithmetic
-//!   (`xbase.encoding.too_long`), and memory that is refused is an error
-//!   (`xbase.alloc.failed`), never a crash. Decoding allocates once, and
+//!   (`xbase.encoding.too_long`). A buffer whose size comes from the
+//!   input is asked for in a way that can fail, and a refusal is the
+//!   error `xbase.alloc.failed`. The error value itself and a few other
+//!   small pieces of fixed size are allocated in the normal way; a
+//!   program that cannot get even those is ended by the allocator, as
+//!   any Rust program is. And where the system hands out more memory
+//!   than it has, a request can be granted and the program be killed
+//!   later. Decoding allocates once, and
 //!   never more than five eighths of the size of the text.
 //!
 //! # Order of checks when decoding

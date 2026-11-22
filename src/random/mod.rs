@@ -210,8 +210,18 @@ pub fn fill(buf: &mut [u8]) -> Result<()> {
 ///
 /// # Errors
 ///
-/// The errors of [`fill`], and `xbase.alloc.failed` when the memory for
-/// `len` bytes cannot be had (the call does not stop the program).
+/// The errors of [`fill`], and `xbase.alloc.failed` when the size
+/// overflows or the memory for `len` bytes is refused. The memory is
+/// asked for before the random source is read.
+///
+/// What holds, exactly: a size that is too large and a reservation that
+/// the allocator refuses come back as this error. With no memory left
+/// at all (not even for the small error value), or on a system that
+/// hands out more memory than it has (Linux with overcommit, a
+/// container with a memory limit), the program can still be stopped by
+/// the system: there the request is granted and the program is killed
+/// later, when the memory is written. Do not pass a length that comes
+/// from outside without a limit of your own.
 ///
 /// # Examples
 ///

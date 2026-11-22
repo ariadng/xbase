@@ -27,11 +27,15 @@ use crate::error::Result;
 /// - Every line is valid JSON (RFC 8259) for every input, and no key is
 ///   in it twice.
 /// - In strings and keys, the quote, the backslash, every control
-///   character, every character that changes the direction of text and
-///   every invisible character is escaped (`\n`, `\"`, `\u202e`, a
-///   surrogate pair above U+FFFF). So one record is one line, and
-///   nothing in the data can drive a terminal. Other text, emoji too, is
-///   written as it is, in UTF-8.
+///   character, every character that changes the direction of text,
+///   every invisible character and every space that is not the plain
+///   space is escaped (`\n`, `\"`, `\u202e`, a surrogate pair above
+///   U+FFFF; the list is in the docs of
+///   [`xbase::error`](mod@crate::error)). So one record is one line, and
+///   nothing in the data can drive a terminal. Other text is written
+///   as it is, in UTF-8. An emoji is too; the variation selector or
+///   the joiner that some emoji carry is escaped, and a JSON reader
+///   gets it back.
 /// - Whole numbers are JSON numbers. A float is a JSON number in the
 ///   shortest form that reads back the same; NaN and the infinities are
 ///   the strings `"NaN"`, `"inf"` and `"-inf"`, because JSON has no such
@@ -58,19 +62,26 @@ use crate::error::Result;
 /// - A [`Secret`](crate::Secret) and a [`redacted`](super::redacted)
 ///   value are always written as `[redacted]`. No option changes that.
 /// - A field is also written as `[redacted]`, whatever its value, when
-///   its key, in lower case and with every `_`, `-`, `.` and space
-///   taken out, **contains** one of these words, folded the same way:
-///   `password`, `passwd`, `secret`, `token`, `authorization`,
-///   `api_key`, `apikey`, `cookie`, `credential`, `private_key`,
-///   `session`. So `user_password`, `X-Api-Key`, `apiKey`,
-///   `privateKey` and `private.key` are all hidden. This hides too much
-///   now and then (`token_count`); that is the safe side. See
+///   its key, in lower case and with everything but the letters `a` to
+///   `z` and the digits taken out, **contains** one of these words,
+///   folded the same way: `password`, `passwd`, `secret`, `token`,
+///   `authorization`, `api_key`, `apikey`, `cookie`, `credential`,
+///   `private_key`, `session`. So `user_password`, `X-Api-Key`,
+///   `apiKey`, `privateKey` and `private.key` are all hidden, and so
+///   are `pass word`, `pass/word` and a key with a tab or an invisible
+///   character inside the word: what would read as a hidden word in a
+///   line is hidden. This hides too much now and then (`token_count`);
+///   that is the safe side. See
 ///   [`redact_keys`](JsonSink::redact_keys) and
 ///   [`default_redaction`](JsonSink::default_redaction).
+/// - **A key longer than 1 024 bytes is always hidden, without being
+///   read.** So the time spent on a key has a fixed bound, also when
+///   the key came from outside.
 /// - Not hidden by these words: `pwd`, `pass`, `auth`, `bearer`, `key`,
 ///   `access_key`, `jwt`, `signature`, `otp`, `pin`, `cvv`,
-///   `card_number`, `dsn`, `database_url`. Add the words your program
-///   needs.
+///   `card_number`, `dsn`, `database_url`, and a key spelled with
+///   look-alike letters (a Cyrillic `а` in `pаssword`). Add the words
+///   your program needs.
 /// - **The message is not looked at.** A password inside the message
 ///   text is written. Put data into fields, not into the message.
 /// - **The text of a value is not looked at either.** What a
@@ -105,34 +116,62 @@ use crate::error::Result;
 /// A `Display` value that fails has `[format error]` after what it
 /// wrote.
 ///
-/// The time, level, target and message always fit in a line. Fields are
-/// tried one by one, in the order given. A field that would make the
-/// line too long is left out whole, **and only that field**: the fields
-/// after it are still tried, each by itself. When fields were left out,
-/// for this reason or because there were more than 64, the line ends
-/// with `fields_dropped` and their number. The last 64 bytes of a line
-/// are kept free for that, so it always fits, and fields fill a line up
-/// to 65 472 bytes. A line is never cut in the middle of a field.
+/// The time, level, target and message always fit in a line. The
+/// fields are written in two rounds:
+///
+/// 1. They are tried one by one, in the order given. A field that fits
+///    is written, whole or cut at the value limit. A field that would
+///    make the line too long is **set aside, and only that field**: the
+///    fields after it are still tried, each by itself. So a long field
+///    never takes the room of a later one.
+/// 2. The fields that were set aside are then written after the
+///    others, in their order, each **cut to the room that is left**,
+///    with `…[cut]` after it. A long value is shown cut, with its key;
+///    it is not left out. A `Display` or `Debug` value of such a field
+///    is asked for its text a second time.
+///
+/// A field is lost only when the line has no room even for its key,
+/// two quotes and the mark, or when its value is of a kind that is
+/// never cut (a number, a boolean, `null`, `[redacted]`). When fields
+/// were lost, for this reason or because there were more than 64, the
+/// line ends with `fields_dropped` and their number. The last 64 bytes
+/// of a line are kept free for that, so it always fits, and fields
+/// fill a line up to 65 472 bytes. A line is never cut inside an
+/// escape, and no quote is left open.
 ///
 /// With the default value limit the first 20 fields of a record always
-/// fit, whatever data is in them and in the message. A record with more
-/// and larger fields can fill the line; later fields are then lost
-/// unless they are small enough for the room that is left. **Put the
-/// fields that matter first.**
+/// fit whole, whatever data is in them and in the message. A record
+/// with more and larger fields can fill the line; fields that find no
+/// room are then lost and counted. **Put the fields that matter
+/// first.**
 ///
 /// # Writing
 ///
 /// The sink does not buffer. Each record is built in memory of its own
 /// and handed to the writer in one go while a lock is held, so
 /// lines of different threads never mix and nothing is lost when the
-/// program ends. A writer that fails, or memory that is refused, drops
-/// the record and is counted in [`stats`](super::stats). A write that
-/// the writer reports as interrupted is tried again, 1 024 times in a
-/// row at most; after that the record is dropped and counted, so a
-/// writer that is interrupted for ever cannot hold a log call. On a pipe,
-/// lines longer than the system's `PIPE_BUF` (4 096 bytes on Linux) can
-/// still mix with the output of *another program* that writes to the
-/// same pipe.
+/// program ends.
+///
+/// **One record never shares a line with another, also when the writer
+/// fails.** When memory for the line is refused, or the writer fails
+/// before it took a byte, the record is dropped and nothing of it is
+/// written. When the writer takes a part of the line and then fails (a
+/// full pipe in non-blocking mode, a full disk), that half line stays
+/// in the output; the sink remembers it, and the next record begins
+/// with a line break. The half line is then one broken line by itself,
+/// and every later record starts at the start of a line. The same is
+/// done after a writer that panicked: nobody can say how much it
+/// wrote, so the next record begins with a line break, which gives an
+/// empty line when the writer had written nothing. Every such record
+/// is counted in [`stats`](super::stats).
+///
+/// A write that the writer reports as interrupted is tried again,
+/// 1 024 times in a row at most; the 1 025th interrupted write in a
+/// row drops the record, which is counted, so a writer that is
+/// interrupted for ever cannot hold a log call. A writer that waits
+/// holds the log call for as long as it waits. On a pipe, lines longer
+/// than the system's `PIPE_BUF` (4 096 bytes on Linux) can still mix
+/// with the output of *another program* that writes to the same pipe.
 ///
 /// # Examples
 ///
@@ -417,9 +456,10 @@ impl JsonSink {
     /// mark. Numbers, booleans and `null` are never cut.
     ///
     /// A line is at most 65 536 bytes. A value that does not fit into
-    /// what is left of its line is left out whole and counted in
-    /// `fields_dropped`, so a limit close to 65 536 can make large
-    /// fields vanish rather than be cut.
+    /// what is left of its line is cut to fit, with the cut mark, and
+    /// written after the fields that fit whole; see "Size limits" at
+    /// the type. So with a limit close to 65 536 a large value is cut
+    /// to the room the line has, which is less than the limit.
     ///
     /// # Examples
     ///

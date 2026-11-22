@@ -8,9 +8,12 @@
 //! stops the program when the allocator says no. These helpers return
 //! `Err(xbase.alloc.failed)` in both cases.
 //!
-//! One limit no library can lift: on a system that hands out more memory
-//! than it has (Linux with overcommit), the allocator may say yes and the
-//! program may be killed later, when the memory is used.
+//! Two limits no library can lift. On a system that hands out more
+//! memory than it has (Linux with overcommit), the allocator may say yes
+//! and the program may be killed later, when the memory is used. And
+//! the error value that reports a refusal is itself a small allocation
+//! made in the normal way: a program that has no memory left even for
+//! that is ended by the allocator (finding S5 of the security review).
 
 use crate::error::{Error, ErrorKind, Result, codes};
 

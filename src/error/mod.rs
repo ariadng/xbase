@@ -52,15 +52,47 @@
 //! an error can never start a new line or reorder what a reader sees.
 //! [`Error::message`] returns the stored text unchanged.
 //!
-//! Escaped are: the C0 and C1 controls and DEL; the line and paragraph
-//! separators; the direction controls; the zero-width and other invisible
-//! characters U+00AD, U+034F, U+115F, U+1160, U+17B4, U+17B5, U+180B to
-//! U+180F, U+200B to U+200D, U+2060 to U+2064, U+206A to U+206F, U+3164,
-//! U+FEFF, U+FFA0, U+FFF9 to U+FFFB; and the tag block. Variation
-//! selectors are **not** escaped, because emoji need them. Spaces of
-//! every kind, private-use characters and the remaining format characters
-//! are not escaped either; none of them can break a line or change the
-//! direction of text.
+//! # The escape set
+//!
+//! One rule serves error texts and log lines: **every character that
+//! prints as nothing, or as a blank that is not the plain space, or that
+//! changes the layout of the text around it, is escaped.** Rust's
+//! standard library has no tables of character categories, so the set
+//! is a fixed list of ranges, taken from **Unicode 16.0**:
+//!
+//! - the controls: U+0000 to U+001F, U+007F to U+009F;
+//! - the line and paragraph separators, U+2028 and U+2029;
+//! - the direction controls: U+061C, U+200E, U+200F, U+202A to U+202E,
+//!   U+2066 to U+2069;
+//! - the other format characters: U+00AD, U+0600 to U+0605, U+06DD,
+//!   U+070F, U+0890, U+0891, U+08E2, U+180E, U+200B to U+200D, U+2060
+//!   to U+2064, U+206A to U+206F, U+FEFF, U+FFF9 to U+FFFB, U+110BD,
+//!   U+110CD, U+13430 to U+1343F, U+1BCA0 to U+1BCA3, U+1D173 to
+//!   U+1D17A;
+//! - every space but the plain one: U+00A0, U+1680, U+2000 to U+200A,
+//!   U+202F, U+205F, U+3000;
+//! - the variation selectors: U+180B to U+180D, U+180F, U+FE00 to
+//!   U+FE0F, U+E0100 to U+E01EF;
+//! - other characters that print as nothing or as a blank: U+034F,
+//!   U+115F, U+1160, U+17B4, U+17B5, U+2065, U+2800, U+3164, U+FFA0,
+//!   U+FFF0 to U+FFF8;
+//! - the tag block and the reserved code points after it, U+E0000 to
+//!   U+E0FFF;
+//! - the non-characters: U+FDD0 to U+FDEF, and the last two code points
+//!   of every plane (U+FFFE, U+FFFF, U+1FFFE, ... U+10FFFF).
+//!
+//! An emoji that carries a variation selector or a joiner therefore
+//! shows an escape in an error text or a log line. That was decided on
+//! purpose: an escaped character in such a text harms nothing, and two
+//! different values must not look the same.
+//!
+//! **The limits of the list.** It is fixed in the code: a format or
+//! invisible character that a later version of Unicode adds is not
+//! escaped until the list is brought up to date. Not escaped, and so
+//! written as they are: private-use characters, code points that are
+//! not assigned and not named above, U+FFFC, combining marks, and
+//! letters that look like other letters. None of these can break a
+//! line or change the direction of text.
 //!
 //! # Foreign code inside an error
 //!
@@ -534,7 +566,7 @@ impl Error {
     /// An [`Error`] that comes inside a `Box`, an `Arc`, an `Arc<dyn
     /// std::error::Error + Send + Sync>` or a `std::io::Error` is taken
     /// out of the wrapper and becomes the direct cause; see "Long
-    /// chains" in the docs of [`crate::error`]. Every other type is
+    /// chains" in the docs of [`crate::error`](mod@crate::error). Every other type is
     /// stored as it is given.
     ///
     /// At most 1 024 causes are kept below one error. When `source` is
@@ -841,7 +873,7 @@ impl Error {
     /// cause that is not an [`Error`]. A `Display` that returns an error
     /// gives `<display failed>`; a `Display` that **panics** is not
     /// caught, and the panic passes through to the caller. See "Foreign
-    /// code inside an error" in the docs of [`crate::error`].
+    /// code inside an error" in the docs of [`crate::error`](mod@crate::error).
     ///
     /// # Examples
     ///

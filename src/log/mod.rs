@@ -64,10 +64,12 @@
 //!    contains one of these words: `password`, `passwd`, `secret`,
 //!    `token`, `authorization`, `api_key`, `apikey`, `cookie`,
 //!    `credential`, `private_key`, `session`. Keys and words are
-//!    compared in lower case with `_`, `-`, `.` and spaces taken out,
-//!    so `userPassword`, `X-Api-Key`, `privateKey` and `private.key`
-//!    are hidden too. A sink can be given more words, or told not to
-//!    use the list.
+//!    compared in lower case with everything but the letters `a` to
+//!    `z` and the digits taken out, so `userPassword`, `X-Api-Key`,
+//!    `privateKey`, `private.key`, `pass word` and `pass/word` are
+//!    hidden too. A key longer than 1 024 bytes is always hidden,
+//!    without being read. A sink can be given more words, or told not
+//!    to use the list.
 //!
 //! What none of them does:
 //!
@@ -80,15 +82,22 @@
 //!   `Secret([redacted])`. The same holds for [`display`].
 //! - Keys that the word list does not know are shown: `pwd`, `pass`,
 //!   `auth`, `bearer`, `key`, `access_key`, `jwt`, `signature`, `otp`,
-//!   `pin`, `cvv`, `card_number`, `dsn`, `database_url`. Add words with
-//!   `redact_keys`.
+//!   `pin`, `cvv`, `card_number`, `dsn`, `database_url`, and keys
+//!   spelled with look-alike letters. Add words with `redact_keys`.
+//! - **A sink of your own gets every field as it was given.** Only a
+//!   `Secret` is hidden from it; a value under a key such as `password`
+//!   is not. The key list is a feature of the built-in sinks.
 //!
 //! Keep secrets in fields, and best of all in a `Secret`.
 //!
-//! The built-in sinks also escape every string, so that one record is
-//! always exactly one line and no control character reaches a terminal.
-//! A sink of your own gets the record as it was given, not escaped and
-//! not cut: that work is then yours.
+//! The built-in sinks also escape every string, so that no control
+//! character reaches a terminal and no data can start a new line. One
+//! record is one line, and one record never shares a line with
+//! another: when a writer takes a part of a line and then fails, the
+//! half line stays in the output as a broken line by itself, and the
+//! next record begins with a line break. A sink of your own gets the
+//! record as it was given, not escaped and not cut: that work is then
+//! yours.
 //!
 //! # What a log call can and cannot do to the program
 //!

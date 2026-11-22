@@ -48,7 +48,7 @@
 //!
 //! A `Display` of a payload that **panics** is not caught: the panic
 //! passes through the conversion. See "Foreign code inside an error" in
-//! the docs of [`crate::error`].
+//! the docs of [`crate::error`](mod@crate::error).
 //!
 //! `io::ErrorKind` maps like this: `NotFound`, `PermissionDenied`,
 //! `AlreadyExists`, `OutOfMemory` and `Unsupported` keep their names;
