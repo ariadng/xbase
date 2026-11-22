@@ -37,7 +37,17 @@
 # - Words are matched with word boundaries on the whole line, strings
 #   included: `unwrap` is refused as a method, as a path (`Option::unwrap`),
 #   in a `use` list and in a string. That is deliberate; reword the string.
-#   Doc comments are comments, so examples may use any word.
+#   Doc comments are comments to these rules.
+# - The examples inside doc comments are code all the same: `cargo test`
+#   runs each of them on the machine of whoever tests the crate, also the
+#   lines that a leading `#` hides from the rendered page. So
+#   doc_example_code() reads every line inside a code fence of a `///` or
+#   `//!` comment (hidden lines included, fences marked `text` left out),
+#   and a short word list is refused there: nothing that starts a program,
+#   opens a socket, reads the environment or touches a file. tests/ gets a
+#   rule of the same kind (test_code): no socket anywhere, no write to the
+#   file system, no `unsafe`, and a child program only in the one file
+#   that needs it. (Final security review, S6.)
 # - Indexing, slicing, casts and arithmetic cannot be found by a grep. They
 #   are left to clippy, and this script makes sure clippy is really asked:
 #   the `deny(...)` block of src/lib.rs must be there verbatim, and every
@@ -393,6 +403,65 @@ manifest_errors() {
 }
 
 # check_absent <description> <extended regex> [<regex of paths to exempt>]
+# Prints "path:line:text" for every line of code inside a doc comment of a
+# source file: the lines between two fence lines (```) of a run of `///`
+# or `//!` lines. A line that starts with `# ` is hidden from the rendered
+# page and still compiled and run, so it is printed like any other. A
+# fence that names something that is not Rust (```text, ```sh) is not
+# code and is left out; a fence with no name, or with one of the rustdoc
+# attributes, is Rust. A run of doc lines that ends inside a fence ends
+# the fence.
+doc_example_code() {
+    find src -name '*.rs' -print0 | sort -z | xargs -0 awk '
+        FNR == 1 { fence = 0; rust = 0 }
+        {
+            line = $0
+            if (line !~ /^[[:space:]]*\/\/[\/!]/) { fence = 0; next }
+            sub(/^[[:space:]]*\/\/[\/!] ?/, "", line)
+            if (line ~ /^[[:space:]]*(```|~~~)/) {
+                if (!fence) {
+                    fence = 1
+                    tag = line
+                    sub(/^[[:space:]]*(```|~~~)[`~]*/, "", tag)
+                    gsub(/[[:space:]{}.]/, "", tag)
+                    rust = (tag == "" || tag ~ /^(rust|no_run|should_panic|compile_fail|ignore|test_harness|edition[0-9]+|standalone_crate|E[0-9]+)(,(rust|no_run|should_panic|compile_fail|ignore|test_harness|edition[0-9]+|standalone_crate|E[0-9]+))*$/)
+                } else {
+                    fence = 0
+                }
+                next
+            }
+            if (fence && rust) printf "%s:%d:%s\n", FILENAME, FNR, line
+        }
+    '
+}
+
+# Prints "path:line:text" for every line of tests/**/*.rs that is not a
+# `//` comment line.
+test_code() {
+    [ -d tests ] || return 0
+    find tests -name '*.rs' -print0 | sort -z | xargs -0 awk '
+        /^[[:space:]]*\/\// { next }
+        { printf "%s:%d:%s\n", FILENAME, FNR, $0 }
+    '
+}
+
+# check_absent_in <text> <label> <extended regex> [<allowed path regex>]:
+# as check_absent, for other code than the library code (doc examples,
+# tests).
+check_absent_in() {
+    local hits
+    hits=$(printf '%s\n' "$1" | grep -E -- "$3" || true)
+    if [ -n "${4:-}" ]; then
+        hits=$(printf '%s\n' "$hits" | grep -v -E -- "$4" || true)
+    fi
+    if [ -z "$hits" ]; then
+        pass "$2"
+    else
+        fail "$2"
+        show "$hits"
+    fi
+}
+
 check_absent() {
     local hits
     hits=$(printf '%s\n' "$LIB" | grep -E -- "$2" || true)
@@ -702,6 +771,41 @@ else
     show "$cfg_hits"
 fi
 
+echo "== ways around the rules (final security review, S6) =="
+# Three things the word rules did not see. A backtrace reads the variables
+# RUST_BACKTRACE and RUST_LIB_BACKTRACE. `available_parallelism` opens
+# files under /sys and /proc. And the thread module: the library needs
+# `thread_local!` and nothing else of it, so the module and `spawn` are
+# refused (a new thread is not a hidden input, but nothing in a library
+# of this kind should start one).
+check_absent "no backtrace (it reads environment variables)" '\b[Bb]acktrace\b'
+check_absent "no available_parallelism (it opens files)" '\bavailable_parallelism\b'
+check_absent "no std::thread and no spawn (thread_local! is the one thing the library needs)" '\bthread\b|\bspawn\b'
+# Doc examples. The one exact form that is let through is the address
+# type `std::net::Ipv4Addr`, which a few examples print as "any value
+# with a Display"; it opens nothing.
+DOC=$(doc_example_code | sed -E 's/std::net::Ipv4Addr/std-ipv4-address/g')
+doc_lines=$(printf '%s\n' "$DOC" | grep -c . || true)
+if [ "$doc_lines" -lt 100 ]; then
+    fail "doc examples: only $doc_lines lines of example code were found (the reader of doc comments is broken)"
+else
+    pass "doc examples: $doc_lines lines of example code are read, hidden lines included"
+fi
+check_absent_in "$DOC" "doc examples: no unsafe" '\bunsafe\b'
+check_absent_in "$DOC" "doc examples: no child program, exit or abort" '\bprocess\b|\bCommand\b|\bexit\b|\babort\b'
+check_absent_in "$DOC" "doc examples: no socket and no std::net (but the address type Ipv4Addr)" '\bnet\b|\bTcp[A-Za-z]*\b|\bUdp[A-Za-z]*\b|\bUnix(Stream|Listener|Datagram)\b|\bToSocketAddrs\b|\bSocketAddr[A-Za-z0-9]*\b'
+check_absent_in "$DOC" "doc examples: no environment variable" '\benv\b|\boption_env\b'
+check_absent_in "$DOC" "doc examples: no file system" '\bfs\b|\bFile\b|\bOpenOptions\b|\bPath\b|\bPathBuf\b|\bread_dir\b|\binclude(_str|_bytes)?\b'
+check_absent_in "$DOC" "doc examples: no stdin, sleep, thread, backtrace or available_parallelism" '\b[Ss]tdin\b|\bsleep\b|\bthread\b|\bspawn\b|\b[Bb]acktrace\b|\bavailable_parallelism\b'
+# Tests. They may read files (the sources, the README, /proc) and one
+# file runs itself again as a child program; they do not open sockets,
+# write to the file system or use `unsafe`.
+TESTS=$(test_code)
+check_absent_in "$TESTS" "tests: no socket (std::net only for the address and parse-error types)" '\bTcp[A-Za-z]*\b|\bUdp[A-Za-z]*\b|\bUnix(Stream|Listener|Datagram)\b|\bToSocketAddrs\b|\bSocketAddr[A-Za-z0-9]*\b|\bstd[[:space:]]*::[[:space:]]*net[[:space:]]*::[[:space:]]*([^IA]|I[^p]|A[^d])|\buse[[:space:]]+std[[:space:]]*::[[:space:]]*net\b'
+check_absent_in "$TESTS" "tests: a child program only in tests/random.rs" '\bCommand\b|\bprocess[[:space:]]*::|::[[:space:]]*process\b' '^tests/random\.rs:'
+check_absent_in "$TESTS" "tests: no write to the file system" '\bfs[[:space:]]*::[[:space:]]*(write|create_dir|create_dir_all|remove_file|remove_dir|remove_dir_all|rename|copy|hard_link|set_permissions|soft_link)\b|\bFile[[:space:]]*::[[:space:]]*(create|create_new|options)\b|\bOpenOptions\b|\bsymlink\b'
+check_absent_in "$TESTS" "tests: no unsafe code" '\bunsafe[[:space:]]*(\{|fn\b|impl\b|extern\b|trait\b)|#!?\[[^]]*\bunsafe\b'
+
 echo "== lint allowances =="
 # Every allow/expect of a clippy lint must be listed in tools/clippy-allow.txt
 # as "<path> <lint> <count>". The list is short on purpose: a new entry is a
@@ -854,19 +958,26 @@ else
     info "stub count: $total ($fallible util::stub() + $infallible // STUB); must be 0 at release"
 fi
 
-echo "== edge-case catalogue (proposal section 7) =="
+echo "== edge-case catalogue (proposal section 7, and the additions) =="
 # Every numbered item of the catalogue needs a test that names it: a
 # comment that starts with the ID (`// E12`, `// B8, B9`, `// G45: ...`) in
 # tests/ or in src/, with no string before it on its line. An ID further
 # inside a comment does not count, so prose that mentions an item is not
-# taken for its test. The IDs are read from the proposal itself: the letter
-# in the heading of each list (`### 7.1 Errors (E)`) and the numbers of its
-# items.
+# taken for its test.
+#
+# The IDs are read from two files. The proposal: the letter in the heading
+# of each list (`### 7.1 Errors (E)`) and the numbers of its items. And
+# docs/plan/catalogue-additions.md, which lists every item that was added
+# after the proposal was written (the proposal itself is not edited): each
+# row of a table whose first cell is an ID, `| E25 | input | result |`.
 CATALOGUE=docs/plan/proposal.md
+ADDITIONS=docs/plan/catalogue-additions.md
 if [ ! -f "$CATALOGUE" ]; then
     fail "$CATALOGUE is missing: the catalogue IDs cannot be read"
+elif [ ! -f "$ADDITIONS" ]; then
+    fail "$ADDITIONS is missing: the IDs of the added catalogue items cannot be read"
 else
-    catalogue_ids=$(awk '
+    proposal_ids=$(awk '
         /^## 7\. / { inside = 1; next }
         /^## / { inside = 0 }
         !inside { next }
@@ -877,6 +988,19 @@ else
         }
         prefix != "" && /^[0-9]+\. / { n = $1; sub(/\.$/, "", n); print prefix n }
     ' "$CATALOGUE" | sort -u)
+    added_ids=$(awk -F'|' '
+        /^\|[[:space:]]*[A-Z][0-9]+[[:space:]]*\|/ { id = $2; gsub(/[[:space:]]/, "", id); print id }
+    ' "$ADDITIONS" | sort -u)
+    proposal_total=$(printf '%s\n' "$proposal_ids" | grep -c . || true)
+    added_total=$(printf '%s\n' "$added_ids" | grep -c . || true)
+    twice=$(comm -12 <(printf '%s\n' "$proposal_ids" | grep . || true) <(printf '%s\n' "$added_ids" | grep . || true) | tr '\n' ' ')
+    if [ -n "$twice" ]; then
+        fail "catalogue: an ID of $ADDITIONS is already an item of the proposal: $twice"
+    fi
+    if [ "$added_total" -eq 0 ]; then
+        fail "no catalogue IDs found in $ADDITIONS (its tables changed)"
+    fi
+    catalogue_ids=$(printf '%s\n%s\n' "$proposal_ids" "$added_ids" | grep . | sort -u)
     id_dirs=""
     for d in tests src; do [ -d "$d" ] && id_dirs="$id_dirs $d"; done
     # shellcheck disable=SC2086
@@ -902,10 +1026,10 @@ else
     unnamed=$(comm -23 <(printf '%s\n' "$catalogue_ids" | grep . || true) <(printf '%s\n' "$named_ids" | grep . || true))
     unnamed_total=$(printf '%s\n' "$unnamed" | grep -c . || true)
     named_total=$((catalogue_total - unnamed_total))
-    if [ "$catalogue_total" -eq 0 ]; then
+    if [ "$proposal_total" -eq 0 ]; then
         fail "no catalogue IDs found in $CATALOGUE (its section 7 moved, or its headings changed)"
     elif [ "$unnamed_total" -eq 0 ]; then
-        pass "all $catalogue_total catalogue items are named in a test"
+        pass "all $catalogue_total catalogue items are named in a test ($proposal_total of the proposal, $added_total added)"
     else
         # "E 3, G 51": how many items of each list have no test yet.
         summary=$(printf '%s\n' "$unnamed" | sed -E 's/[0-9]+$//' | sort | uniq -c | awk '{ printf "%s%s %s", sep, $2, $1; sep = ", " }')

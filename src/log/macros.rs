@@ -87,7 +87,7 @@ macro_rules! log {
 ///
 /// ```
 /// xbase::trace!("entering the loop", round = 3);
-/// xbase::trace!(target: "net", "bytes read", count = 512usize);
+/// xbase::trace!(target: "wire", "bytes read", count = 512usize);
 /// ```
 #[macro_export]
 macro_rules! trace {

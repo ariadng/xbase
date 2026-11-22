@@ -30,7 +30,10 @@ fn a_fresh_process_logs_nothing() {
         Level::Error,
     ];
     for level in levels {
-        assert!(!xbase::log::enabled(level), "{level} is on in a fresh process");
+        assert!(
+            !xbase::log::enabled(level),
+            "{level} is on in a fresh program"
+        );
     }
     for level in levels.into_iter().rev() {
         assert!(!xbase::log::enabled(level));
@@ -53,7 +56,11 @@ fn a_fresh_process_logs_nothing() {
     // Nothing was written, counted or changed by any of this.
     let stats = xbase::log::stats();
     assert_eq!(
-        (stats.write_errors, stats.sink_panics, stats.reentrant_dropped),
+        (
+            stats.write_errors,
+            stats.sink_panics,
+            stats.reentrant_dropped
+        ),
         (0, 0, 0)
     );
     xbase::log::flush();
