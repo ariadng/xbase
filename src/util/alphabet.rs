@@ -9,8 +9,8 @@
 //!
 //! - [`hex_value`] and [`crockford_value`] are **plain**: they branch on
 //!   the byte. They are for IDs, which are not secrets.
-//! - [`mask_in_range`], [`mask_eq`] and [`select`] are written with no
-//!   branch and no table lookup on the data. The hex, base64 and base32
+//! - [`mask_in_range`] and [`mask_eq`] are written with no branch and
+//!   no table lookup on the data. The hex, base64 and base32
 //!   codecs are built from them, so that the same code is fit for keys.
 
 /// The Crockford base32 alphabet: the digits, then the letters without
@@ -80,13 +80,6 @@ pub(crate) fn mask_eq(a: u8, b: u8) -> u8 {
     !borrow
 }
 
-/// `a` when `mask` is `0xFF`, `b` when it is `0x00`. No branch.
-///
-/// `mask` must be one of the two; the mask helpers above give nothing else.
-pub(crate) fn select(mask: u8, a: u8, b: u8) -> u8 {
-    (a & mask) | (b & !mask)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,16 +144,6 @@ mod tests {
         for a in 0..=255u8 {
             for b in 0..=255u8 {
                 assert_eq!(mask_eq(a, b), if a == b { 0xFF } else { 0x00 });
-            }
-        }
-    }
-
-    #[test]
-    fn select_picks_by_mask() {
-        for a in [0u8, 1, 0x55, 0xAA, 0xFF] {
-            for b in [0u8, 2, 0x0F, 0xF0, 0xFF] {
-                assert_eq!(select(0xFF, a, b), a);
-                assert_eq!(select(0x00, a, b), b);
             }
         }
     }

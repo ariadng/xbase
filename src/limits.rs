@@ -6,7 +6,6 @@
 //!
 //! A cap is a fixed upper bound on something that data from outside could
 //! otherwise grow without end. No other file holds a bare cap number.
-#![allow(dead_code)] // SKELETON: remove when every package has landed
 
 /// Context frames kept on one error. Later frames are dropped and counted.
 pub(crate) const MAX_CONTEXT_FRAMES: usize = 32;
