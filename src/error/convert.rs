@@ -33,6 +33,20 @@
 //! written, then `<display failed>`. The text taken from a std error is
 //! cut at 8 192 bytes, with `…<cut>` after it.
 //!
+//! **An `io::Error` that carries an [`Error`] of this crate** (an
+//! `io::Read` or `io::Write` adapter that returns
+//! `io::Error::other(error)`) is taken apart: the result has the code
+//! `std.io`, the kind of the `io::Error`, the same text as message, and
+//! the inner error **itself** as its cause, not the `io::Error`. So the
+//! cap of 1 024 causes and the drop without recursion hold for a chain
+//! that passes through `io::Error` any number of times, and the report
+//! shows the inner error with its code and attributes. `find_source`
+//! finds the inner [`Error`]; it no longer finds an `io::Error` there.
+//!
+//! A `Display` of a payload that **panics** is not caught: the panic
+//! passes through the conversion. See "Foreign code inside an error" in
+//! the docs of [`crate::error`].
+//!
 //! `io::ErrorKind` maps like this: `NotFound`, `PermissionDenied`,
 //! `AlreadyExists`, `OutOfMemory` and `Unsupported` keep their names;
 //! `TimedOut` is `Timeout`; `InvalidInput` is `InvalidArgument`;
@@ -54,6 +68,12 @@ where
     Error::new(kind, code, message).with_source_as_message(error)
 }
 
+/// True when the payload of `error` is an [`Error`] of this crate
+/// (`io::Error::other(error)`, or an adapter that returns one).
+pub(super) fn carries_own_error(error: &std::io::Error) -> bool {
+    error.get_ref().is_some_and(|payload| payload.is::<Error>())
+}
+
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Error {
         use std::io::ErrorKind as Io;
@@ -68,7 +88,19 @@ impl From<std::io::Error> for Error {
             Io::InvalidData => ErrorKind::InvalidInput,
             _ => ErrorKind::Io,
         };
-        from_std(kind, codes::STD_IO, error)
+        if !carries_own_error(&error) {
+            return from_std(kind, codes::STD_IO, error);
+        }
+        // The payload is an error of this crate. It is taken out and
+        // kept as a direct cause; left inside the `io::Error` it would
+        // be outside the cap on causes and would be dropped by
+        // recursion (finding S1 of the security review).
+        let message = foreign_text(&error);
+        match error.downcast::<Error>() {
+            Ok(inner) => Error::new(kind, codes::STD_IO, message).with_source(inner),
+            // Cannot happen: the payload was just seen to be an `Error`.
+            Err(error) => Error::new(kind, codes::STD_IO, message).with_plain_source(error),
+        }
     }
 }
 

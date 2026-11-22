@@ -1436,13 +1436,15 @@ fn a_converted_std_error_prints_its_text_once() {
     let error = Error::from(fmt::Error);
     assert_eq!(format!("{error:?}").lines().count(), 1);
 
-    // What is below the std error is still printed: an `io::Error` made
-    // from an error hands on the cause of that error.
+    // An `io::Error` made from an error of xbase is another matter
+    // (finding S1 of the security review, item E36): the inner error is
+    // taken out and is the direct cause, so it is printed, with its own
+    // code, and what is below it after that.
     let inner = plain("inner").with_source(io::Error::other("the root"));
     let error = Error::from(io::Error::other(inner));
     assert_eq!(
         format!("{error:?}"),
-        "inner [std.io, io]\ncaused by: the root"
+        "inner [std.io, io]\ncaused by: inner [test.plain, other]\ncaused by: the root"
     );
 
     // Deeper in a chain the same holds.
@@ -1481,4 +1483,267 @@ fn empty_context_frames_are_printed_as_they_are() {
     let error = plain("").context("");
     assert_eq!(error.to_string(), "");
     assert_eq!(format!("{error:?}"), " [test.plain, other]");
+}
+
+/// Runs `work` on a thread with a small stack, so that any recursion
+/// over a long chain is seen as a crash of the test.
+fn on_a_small_stack(work: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(work)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Checks a chain built by a million wraps: it prints, it was cut to
+/// the cap, and every method that walks it returns.
+fn check_a_long_chain(error: Error, wraps: u32, per_wrap: u32) {
+    assert_eq!(error.chain().count(), 33);
+    assert!(error.find_source::<Error>().is_some());
+    let _ = error.root_cause().to_string();
+    let copy = error.clone();
+    let report = format!("{copy:?}");
+    assert_eq!(report.lines().count(), 33);
+    let mut kept = 0u32;
+    let mut cause = StdError::source(&error);
+    while let Some(current) = cause {
+        // Every cause is an error of xbase, held directly: nothing is
+        // hidden inside a wrapper where the cap could not see it.
+        assert!(current.is::<Error>(), "cause {kept} is a wrapper");
+        kept += 1;
+        cause = current.source();
+    }
+    assert!((513..=1_025).contains(&kept), "{kept}");
+    let dropped = wraps * per_wrap - kept;
+    let first_line = report.lines().next().unwrap();
+    assert!(
+        first_line.ends_with(&format!("({dropped} causes dropped)")),
+        "{first_line}"
+    );
+    drop(error);
+    drop(copy);
+}
+
+#[test]
+fn a_chain_of_a_million_through_a_box() {
+    // E36 (a new item). Finding S1 of the security review: 3 000 levels
+    // of `with_source(Box::new(error))` overflowed a 256 KiB stack when
+    // the chain was dropped.
+    on_a_small_stack(|| {
+        let mut error = plain("the first failure");
+        for _ in 0..1_000_000u32 {
+            error = plain("retry").with_source(Box::new(error));
+        }
+        check_a_long_chain(error, 1_000_000, 1);
+    });
+}
+
+#[test]
+fn a_chain_of_a_million_through_an_arc() {
+    // E36. Finding S1: an `Arc<Error>` as a cause.
+    on_a_small_stack(|| {
+        let mut error = plain("the first failure");
+        for _ in 0..1_000_000u32 {
+            error = plain("retry").with_source(std::sync::Arc::new(error));
+        }
+        check_a_long_chain(error, 1_000_000, 1);
+    });
+    // The same with the `Arc` of any error, which is what xbase itself
+    // stores.
+    on_a_small_stack(|| {
+        let mut error = plain("the first failure");
+        for _ in 0..1_000_000u32 {
+            let shared: std::sync::Arc<dyn StdError + Send + Sync> = std::sync::Arc::new(error);
+            error = plain("retry").with_source(shared);
+        }
+        check_a_long_chain(error, 1_000_000, 1);
+    });
+}
+
+#[test]
+fn a_chain_of_a_million_through_io_errors() {
+    // E36. Finding S1: the chain that xbase's own conversion built. An
+    // adapter returns `io::Error::other(error)`, the caller uses `?`.
+    on_a_small_stack(|| {
+        let mut error = plain("the first failure");
+        for _ in 0..1_000_000u32 {
+            error = Error::from(io::Error::other(error));
+        }
+        assert_eq!(error.code(), "std.io");
+        assert_eq!(error.to_string(), "the first failure");
+        check_a_long_chain(error, 1_000_000, 1);
+    });
+    // And an `io::Error` that carries an error, set as a cause by hand:
+    // it is converted, so each wrap adds two causes.
+    on_a_small_stack(|| {
+        let mut error = plain("the first failure");
+        for _ in 0..1_000_000u32 {
+            error = plain("retry").with_source(io::Error::other(error));
+        }
+        check_a_long_chain(error, 1_000_000, 2);
+    });
+}
+
+#[test]
+fn an_error_taken_out_of_a_wrapper_is_the_direct_cause() {
+    // E36. What `with_source` and `?` do with the wrappers of std.
+    let inner = || {
+        Error::invalid_input("test.inner", "the inner error")
+            .with_attr("position", 7u64)
+            .context("reading")
+    };
+    let is_inner = |error: &Error| {
+        let cause = StdError::source(error).unwrap();
+        let cause = cause.downcast_ref::<Error>().expect("a direct cause");
+        assert_eq!(cause.code(), "test.inner");
+        assert_eq!(cause.position(), Some(7));
+        assert_eq!(cause.to_string(), "reading: the inner error");
+    };
+    is_inner(&plain("top").with_source(inner()));
+    is_inner(&plain("top").with_source(Box::new(inner())));
+    is_inner(&plain("top").with_source(std::sync::Arc::new(inner())));
+    let shared: std::sync::Arc<dyn StdError + Send + Sync> = std::sync::Arc::new(inner());
+    is_inner(&plain("top").with_source(shared));
+
+    // An `Arc` that someone else still holds: the cause is a clone, and
+    // the holder keeps its own.
+    let held = std::sync::Arc::new(inner());
+    let error = plain("top").with_source(std::sync::Arc::clone(&held));
+    is_inner(&error);
+    assert_eq!(held.code(), "test.inner");
+    assert_eq!(std::sync::Arc::strong_count(&held), 1);
+
+    // `?` on an `io::Error` that carries an error of xbase: code and
+    // kind of the `io::Error`, the text as message, the inner error as
+    // the direct cause. The report shows the inner error with its code.
+    let converted = Error::from(io::Error::new(io::ErrorKind::TimedOut, inner()));
+    assert_eq!(converted.code(), "std.io");
+    assert_eq!(converted.kind(), ErrorKind::Timeout);
+    assert_eq!(converted.message(), "reading: the inner error");
+    is_inner(&converted);
+    assert!(converted.find_source::<io::Error>().is_none());
+    assert_eq!(
+        format!("{converted:?}"),
+        "reading: the inner error [std.io, timeout]\n\
+         caused by: reading: the inner error [test.inner, invalid_input] position=7"
+    );
+
+    // An `io::Error` without such a payload is kept as it was.
+    let plain_io = Error::from(io::Error::other("the disk is gone"));
+    assert!(plain_io.find_source::<io::Error>().is_some());
+    let by_hand = plain("top").with_source(io::Error::other("the disk is gone"));
+    assert!(by_hand.find_source::<io::Error>().is_some());
+    assert!(StdError::source(&by_hand).unwrap().is::<io::Error>());
+    // Other foreign types too.
+    let foreign = plain("top").with_source(Loop);
+    assert!(StdError::source(&foreign).unwrap().is::<Loop>());
+    let boxed_foreign = plain("top").with_source(Box::new(Loop));
+    assert!(StdError::source(&boxed_foreign).unwrap().is::<Box<Loop>>());
+}
+
+/// A foreign error whose `Display` panics.
+#[derive(Debug)]
+struct PanicsWhenShown;
+
+impl fmt::Display for PanicsWhenShown {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        panic!("the Display of a cause panicked (this line is part of test E32)");
+    }
+}
+
+impl StdError for PanicsWhenShown {}
+
+#[test]
+fn a_cause_whose_display_panics() {
+    // E32 (a new item). Defect D3 of the edge-case audit. The rule: xbase
+    // never turns an `Err` into a panic; a panic raised inside foreign
+    // code passes through `report()`, `{:?}` and the conversions, as
+    // the docs say. Inside a log call it is caught.
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let error = Error::internal("test.top", "saving failed").with_source(PanicsWhenShown);
+    // `Display` prints the error itself, not its causes: no panic.
+    assert_eq!(error.to_string(), "saving failed");
+    assert_eq!(error.message(), "saving failed");
+    assert_eq!(error.chain().count(), 2);
+    assert!(error.find_source::<PanicsWhenShown>().is_some());
+    let copy = error.clone();
+    drop(copy);
+    // The report and `{:?}` print the cause: the panic passes through.
+    assert!(catch_unwind(AssertUnwindSafe(|| error.report().to_string())).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| format!("{error:?}"))).is_err());
+    // The conversion takes the text of the payload: the same.
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| Error::from(io::Error::other(
+            PanicsWhenShown
+        ))))
+        .is_err()
+    );
+    // The error is still whole afterwards.
+    assert_eq!(error.code(), "test.top");
+
+    // The log path catches it: the call returns, the record is lost and
+    // counted, and the next record is written.
+    use xbase::log::{Field, Level, Logger, MemorySink, Value};
+    for sink in [MemorySink::text(), MemorySink::json()] {
+        let logger = Logger::new(sink.clone());
+        let before = xbase::log::stats().sink_panics;
+        logger.log(
+            Level::Error,
+            "test",
+            &"with a cause that panics",
+            &[Field::new("error", Value::Error(&error))],
+        );
+        assert!(xbase::log::stats().sink_panics > before);
+        assert!(sink.lines().is_empty());
+        logger.log(Level::Error, "test", &"the next record", &[]);
+        assert_eq!(sink.lines().len(), 1);
+    }
+}
+
+#[test]
+fn width_and_precision_are_ignored() {
+    // E33 (a new item). An error is a sentence, not a column: padding
+    // and cutting flags do nothing.
+    let error = Error::new(ErrorKind::NotFound, "test.msg", "msg");
+    assert_eq!(format!("[{error:>20}]"), "[msg]");
+    assert_eq!(format!("[{error:<20}]"), "[msg]");
+    assert_eq!(format!("[{error:^20}]"), "[msg]");
+    assert_eq!(format!("[{error:.2}]"), "[msg]");
+    assert_eq!(format!("[{error:*>9.1}]"), "[msg]");
+    let kind = ErrorKind::NotFound;
+    assert_eq!(format!("[{kind:>20}]"), "[not_found]");
+    assert_eq!(format!("[{kind:<20}]"), "[not_found]");
+    assert_eq!(format!("[{kind:.2}]"), "[not_found]");
+    let report = error.report();
+    assert_eq!(format!("[{report:>40.3}]"), "[msg [test.msg, not_found]]");
+}
+
+#[test]
+fn a_message_of_a_megabyte_is_kept_whole() {
+    // E34 (a new item). The message of an error is the caller's own
+    // text and has no cap; the caps are on what comes from outside
+    // (frames, attributes, causes, foreign text, `echo`).
+    let message = "m".repeat(1_000_000);
+    let error = Error::new(ErrorKind::Other, "test.big", message.clone());
+    assert_eq!(error.message().len(), 1_000_000);
+    assert_eq!(error.to_string().len(), 1_000_000);
+    assert_eq!(error.to_string(), message);
+    let report = error.report().to_string();
+    assert_eq!(report.len(), 1_000_000 + " [test.big, other]".len());
+}
+
+#[test]
+fn echo_counts_characters_before_escaping() {
+    // E35 (a new item). The cap of `echo` is 120 characters of input;
+    // each may grow when escaped.
+    let breaks = "\n".repeat(120);
+    assert_eq!(echo(&breaks), "\\n".repeat(120));
+    assert_eq!(echo(&breaks).chars().count(), 240);
+    let more = "\n".repeat(121);
+    assert_eq!(echo(&more), "\\n".repeat(120));
+    // The longest escape is `\u{10ffff}`, ten characters: 1 200 out.
+    let longest = "\u{10ffff}".repeat(500);
+    assert_eq!(echo(&longest), "\\u{10ffff}".repeat(120));
+    assert_eq!(echo(&longest).len(), 1_200);
 }
