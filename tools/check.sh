@@ -590,13 +590,17 @@ RAW_LIB=$(library_code)
 # - the type `std::net::AddrParseError`, in the conversions of error/convert.rs
 #   (a parse error, not networking);
 # - the one import of the unwind guard, in log/guard.rs;
-# - `TextSink::stderr()` and its three relatives, in log/global.rs.
+# - `TextSink::stderr()` and its three relatives, in log/global.rs;
+# - the one read of the ID of the running program, in uuid/v7.rs: the line
+#   `std::process::id()` with nothing else on it (wave 2 review, C1: a
+#   generator state copied by fork must be told from the original).
 LIB=$(printf '%s\n' "$RAW_LIB" | sed -E \
     -e 's/clippy[[:space:]]*::[[:space:]]*[A-Za-z0-9_]+/clippy-lint/g' \
     -e '/^src\/lib\.rs:/ s/env!\("CARGO_PKG_VERSION"\)/package-version/g' \
     -e '/^src\/error\/convert\.rs:/ s/std::net::AddrParseError/std-addr-parse-error/g' \
     -e '/^src\/log\/guard\.rs:/ s/^([^:]*:[0-9]+:)use std::panic::\{(AssertUnwindSafe, catch_unwind|catch_unwind, AssertUnwindSafe)\};$/\1unwind-guard-import/' \
-    -e '/^src\/log\/global\.rs:/ s/(TextSink|JsonSink)::(stderr|stdout)\(\)/sink-on-a-standard-stream/g')
+    -e '/^src\/log\/global\.rs:/ s/(TextSink|JsonSink)::(stderr|stdout)\(\)/sink-on-a-standard-stream/g' \
+    -e '/^src\/uuid\/v7\.rs:/ s/^([^:]*:[0-9]+:)[[:space:]]*std::process::id\(\)$/\1program-id-read/')
 check_absent "no unsafe" '\bunsafe\b'
 check_absent "no unwrap (method, path or import)" '\bunwrap\b|\bunwrap_unchecked\b'
 check_absent "no expect (method, path, import or attribute)" '\bexpect\b|\bexpect_err\b'
@@ -605,7 +609,7 @@ check_absent "no todo!" '\btodo\b'
 check_absent "no unimplemented!" '\bunimplemented\b'
 check_absent "no unreachable!" '\bunreachable\b|\bunreachable_unchecked\b'
 check_absent "no assert! outside tests" '\b(debug_)?assert(_eq|_ne)?\b'
-check_absent "no std::process, exit or abort" '\bprocess\b|\bexit\b|\babort\b'
+check_absent "no std::process, exit or abort (but the program ID read in uuid/v7.rs)" '\bprocess\b|\bexit\b|\babort\b'
 check_absent "no include!, include_str! or include_bytes!" '\binclude(_str|_bytes)?\b'
 check_absent "no std::env and no env! (but the package version in lib.rs)" '\benv\b'
 check_absent "no println!, eprintln!, print!, eprint! or dbg!" '\b(e?println|e?print|dbg)\b'

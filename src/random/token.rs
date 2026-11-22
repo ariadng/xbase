@@ -27,8 +27,16 @@ use crate::secret::Wipe;
 ///
 /// The `xbase.random.*` codes when the source fails (always
 /// `xbase.random.unsupported` on Windows and wasm);
-/// `xbase.encoding.too_long` or `xbase.alloc.failed` when `bytes` is
-/// too large. The call does not stop the program for any length.
+/// `xbase.encoding.too_long` when the text would be longer than a
+/// string can be, and `xbase.alloc.failed` when the memory for `bytes`
+/// bytes is refused. Both are found before the random source is asked.
+///
+/// xbase itself never stops the program over a length. It cannot speak
+/// for the operating system: where the system hands out more memory
+/// than it has (Linux with overcommit, or a container with a memory
+/// limit), a very large request can be granted and the program be
+/// killed later, when the memory is written. Do not pass a length that
+/// comes from outside without a limit of your own.
 ///
 /// # Examples
 ///

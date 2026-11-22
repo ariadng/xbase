@@ -54,10 +54,25 @@
 //!   time in the UUID moves one millisecond ahead of the clock. Nothing
 //!   waits and nothing fails. A program that wants the true time more
 //!   than the order uses [`Uuid::v7_from_parts`].
-//! - **Nothing is promised across programs.** Two programs, or a parent
-//!   and the child of a `fork`, can make UUIDs with the same time and
-//!   counter; the 62 random bits keep them apart. Their UUIDs are
-//!   ordered by the millisecond only.
+//! - **Nothing is promised across programs.** Two programs can make
+//!   UUIDs with the same time and counter; the 62 random bits keep them
+//!   apart. Their UUIDs are ordered by the millisecond only.
+//! - **After a `fork`** the child has a copy of the generator's state.
+//!   [`Uuid::v7`] and [`UuidV7Generator::next`] see that they run in
+//!   another program and do not count on from the copied counter: the
+//!   time moves 1 millisecond past the copied time and the counter is
+//!   set afresh. The UUIDs of the child stay above those made before
+//!   the `fork`; between parent and child only the random bits are
+//!   promised to differ. The check compares the IDs the operating
+//!   system gives to running programs, so it cannot see a child that
+//!   was given the very ID its parent had (a new ID space, or an ID
+//!   that came round again); the 62 random bits still differ there.
+//! - **Do not `fork` a program with several threads while another
+//!   thread may be making an ID.** That thread can hold a lock of the
+//!   generator or of the random source at the instant of the `fork`;
+//!   in the child the lock is then never given back, and the child's
+//!   next call waits for ever. Call `fork` while the program has one
+//!   thread. (This is the general rule for `fork` and threads.)
 //! - The clock must be between 1970 and the year 10889 (48 bits of
 //!   milliseconds); outside, the call fails with `xbase.clock.before_epoch`
 //!   or `xbase.clock.too_far`. `xbase.uuid.exhausted` is returned when the
@@ -76,15 +91,18 @@
 //!
 //! # Errors
 //!
-//! | Code | When |
-//! |---|---|
-//! | `xbase.uuid.invalid_length` | text or a slice of a wrong length |
-//! | `xbase.uuid.invalid_format` | a hyphen missing or misplaced; in the lenient form, one brace without the other or a wrong prefix |
-//! | `xbase.uuid.invalid_char` | a byte that is not a hex digit; the attribute `position` is its byte offset in the text given |
-//! | `xbase.uuid.exhausted` | version 7: the counter is full at the last millisecond |
-//! | `xbase.clock.before_epoch`, `xbase.clock.too_far` | version 7: the time is outside 48 bits of milliseconds |
+//! | Code | Kind | When |
+//! |---|---|---|
+//! | `xbase.uuid.invalid_length` | `InvalidInput` | The text, or the slice, does not have the length of a UUID. Attribute `length`: the length in bytes of what was given. |
+//! | `xbase.uuid.invalid_format` | `InvalidInput` | A hyphen is missing or misplaced; in the lenient form, one brace without the other or a wrong prefix. |
+//! | `xbase.uuid.invalid_char` | `InvalidInput` | A byte that is not a hex digit. Attribute `position`: its byte offset in the text given. |
+//! | `xbase.uuid.exhausted` | `Exhausted` | Version 7: the counter is full at the last millisecond. |
+//! | `xbase.clock.before_epoch` | `OutOfRange` | Version 7: the system clock is before 1970. |
+//! | `xbase.clock.too_far` | `OutOfRange` | Version 7: the time is 2^48 milliseconds or more. |
+//! | `xbase.random.*` | | The random source failed; see [`random`](crate::random#error-codes). |
 //!
-//! No error holds any part of the text that was given.
+//! An error never holds a byte of the text that was read, only
+//! positions and lengths.
 
 use core::str::FromStr;
 
@@ -99,6 +117,7 @@ mod v7;
 
 pub use inspect::{Variant, Version};
 pub use v7::UuidV7Generator;
+pub(crate) use v7::program_id;
 
 /// A UUID: 16 bytes in the order of RFC 9562.
 ///
@@ -253,7 +272,8 @@ impl Uuid {
     ///
     /// # Errors
     ///
-    /// `xbase.uuid.invalid_length` for any other length.
+    /// `xbase.uuid.invalid_length` for any other length. The attribute
+    /// `length` is the length of the slice.
     ///
     /// # Examples
     ///
@@ -270,8 +290,9 @@ impl Uuid {
             Ok(bytes) => Ok(Uuid(bytes)),
             Err(_) => Err(Error::invalid_input(
                 codes::UUID_INVALID_LENGTH,
-                "a UUID is 16 bytes long",
-            )),
+                "the slice does not have the length of a UUID",
+            )
+            .with_attr("length", bytes.len())),
         }
     }
 

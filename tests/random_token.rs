@@ -125,6 +125,85 @@ mod with_a_source {
     }
 
     #[test]
+    fn the_last_length_that_fits_and_the_first_that_does_not() {
+        // R16
+        // Wave 2 review, missing test 8. Which of the two errors comes
+        // is exact: `too_long` when the length of the text does not fit
+        // a `usize`, `alloc.failed` when it fits and the memory for the
+        // bytes is refused. Every length here is above what any
+        // allocator can give (more than half the address space), so no
+        // memory is touched.
+        const LAST_BASE64: usize = usize::MAX / 4 * 3 + 2;
+        const LAST_HEX: usize = usize::MAX / 2;
+        assert_eq!(
+            base64::URL_SAFE_NO_PAD.encoded_len(LAST_BASE64).unwrap(),
+            usize::MAX
+        );
+        assert!(
+            base64::URL_SAFE_NO_PAD
+                .encoded_len(LAST_BASE64 + 1)
+                .is_err()
+        );
+        assert_eq!(hex::encoded_len(LAST_HEX).unwrap(), usize::MAX - 1);
+        assert!(hex::encoded_len(LAST_HEX + 1).is_err());
+
+        for bytes in [
+            LAST_BASE64,
+            LAST_BASE64 - 1,
+            LAST_BASE64 - 2,
+            LAST_BASE64 - 3,
+        ] {
+            let error = random::token(bytes).unwrap_err();
+            assert_eq!(error.code(), "xbase.alloc.failed", "{bytes}");
+            assert_eq!(error.kind(), ErrorKind::OutOfMemory);
+        }
+        for bytes in [LAST_BASE64 + 1, LAST_BASE64 + 2, usize::MAX - 1, usize::MAX] {
+            let error = random::token(bytes).unwrap_err();
+            assert_eq!(error.code(), "xbase.encoding.too_long", "{bytes}");
+            assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+        }
+        for bytes in [LAST_HEX, LAST_HEX - 1] {
+            let error = random::token_hex(bytes).unwrap_err();
+            assert_eq!(error.code(), "xbase.alloc.failed", "{bytes}");
+            assert_eq!(error.kind(), ErrorKind::OutOfMemory);
+        }
+        for bytes in [LAST_HEX + 1, LAST_HEX + 2, usize::MAX - 1, usize::MAX] {
+            let error = random::token_hex(bytes).unwrap_err();
+            assert_eq!(error.code(), "xbase.encoding.too_long", "{bytes}");
+            assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+        }
+        // The source still works after all those refusals.
+        assert_eq!(random::token(16).unwrap().len(), 22);
+    }
+
+    #[test]
+    fn tokens_of_a_mebibyte() {
+        // R16
+        // Wave 2 review, missing test 8: 1 MiB and the two lengths
+        // after it, so that each rest of a division by 3 is met. The
+        // strict decoders read the text back to that many bytes, which
+        // also shows that the spare bits of the last character are zero.
+        const MIB: usize = 1 << 20;
+        for bytes in [MIB, MIB + 1, MIB + 2] {
+            let token = random::token(bytes).unwrap();
+            assert_eq!(token.len(), bytes / 3 * 4 + [0, 2, 3][bytes % 3]);
+            assert!(token.bytes().all(|c| URL_SAFE.contains(&c)));
+            let raw = base64::URL_SAFE_NO_PAD.decode(&token).unwrap();
+            assert_eq!(raw.len(), bytes);
+            // Not a run of one value: all 256 byte values are there. One
+            // given value is missing from 2^20 bytes with a chance of
+            // (255/256)^(2^20), below 2^-5900.
+            let seen: BTreeSet<u8> = raw.iter().copied().collect();
+            assert_eq!(seen.len(), 256);
+
+            let token = random::token_hex(bytes).unwrap();
+            assert_eq!(token.len(), bytes * 2);
+            assert!(token.bytes().all(|c| HEX.contains(&c)));
+            assert_eq!(hex::decode(&token).unwrap().len(), bytes);
+        }
+    }
+
+    #[test]
     fn every_symbol_of_each_alphabet_shows_up() {
         // R16
         // 4 096 bytes are 5 462 base64 characters. One given symbol is

@@ -46,6 +46,34 @@
 //!   fails with `xbase.ulid.exhausted`; it works again once the clock
 //!   has passed the time of the last ID.
 //!
+//! # Order, and what a `fork` does to it
+//!
+//! The order of the monotonic form is promised **inside one running
+//! program only**. Two programs, or one program before and after a
+//! restart, share nothing.
+//!
+//! The child of a `fork` has a copy of the generator's state, and "the
+//! last ID plus 1" would be the same ID in the parent and in the child.
+//! So the state remembers which running program used it last. When
+//! [`Ulid::monotonic`] or [`UlidGenerator::next`] finds itself in
+//! another program, it starts again as on a first call: the time of the
+//! clock and 80 fresh random bits. That first ID of the child is above
+//! the IDs made before the `fork` only when the clock has moved on.
+//! [`UlidGenerator::next_from_parts`] does not make this check: its
+//! time and random value are the caller's.
+//!
+//! The check compares the IDs the operating system gives to running
+//! programs. It cannot see a child that was given the very ID its
+//! parent had (a new ID space, or an ID that came round again). Where
+//! that can happen, make the first ID of the child with [`Ulid::new`].
+//!
+//! **Do not `fork` a program with several threads while another thread
+//! may be making an ID.** That thread can hold a lock of the generator
+//! or of the random source at the instant of the `fork`; in the child
+//! the lock is then never given back, and the child's next call waits
+//! for ever. Call `fork` while the program has one thread. (This is
+//! the general rule for `fork` and threads.)
+//!
 //! # A ULID is not a secret
 //!
 //! A ULID is made to be unique, not to be hidden. It carries the time it
@@ -83,8 +111,8 @@
 //!
 //! | Code | Kind | When |
 //! |---|---|---|
-//! | `xbase.ulid.invalid_length` | `InvalidInput` | The text is not 26 bytes long. Attribute `length`. |
-//! | `xbase.ulid.invalid_char` | `InvalidInput` | A byte that is not a symbol of the alphabet. Attribute `position`. |
+//! | `xbase.ulid.invalid_length` | `InvalidInput` | The text does not have the length of a ULID, 26 bytes. Attribute `length`: the length in bytes of what was given. |
+//! | `xbase.ulid.invalid_char` | `InvalidInput` | A byte that is not a symbol of the alphabet. Attribute `position`: its byte offset in the text given. |
 //! | `xbase.ulid.overflow` | `InvalidInput` | The first character is above `7`: the value does not fit 128 bits. |
 //! | `xbase.ulid.invalid_parts` | `InvalidArgument` | A random value of 2^80 or more was given. |
 //! | `xbase.ulid.exhausted` | `Exhausted` | Monotonic: the 80 random bits are full in this millisecond. |
