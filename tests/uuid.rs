@@ -7,7 +7,8 @@
 //! of RFC 9562 (proposal 8.2), and the rule that no error holds input.
 //!
 //! Items U39 to U42 are not in the catalogue. They were added by this
-//! package for cases the catalogue leaves open.
+//! package for cases the catalogue leaves open. U48 and U51 were added
+//! after the wave 2 review.
 
 mod common;
 
@@ -18,7 +19,7 @@ use std::hash::{Hash, Hasher};
 use common::Rng;
 use xbase::error::codes;
 use xbase::uuid::{Variant, Version};
-use xbase::{Error, ErrorKind, Uuid};
+use xbase::{Attr, Error, ErrorKind, Uuid};
 
 /// The version 7 vector of RFC 9562 A.6, lower case.
 const V7: &str = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f";
@@ -57,6 +58,105 @@ fn assert_length(error: &Error) {
     assert_eq!(error.code(), codes::UUID_INVALID_LENGTH);
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
     assert_eq!(error.position(), None);
+    // The length of what was given, and nothing else (U48 checks the
+    // number).
+    let keys: Vec<&str> = error.attrs().map(|(key, _)| key).collect();
+    assert_eq!(keys, ["length"]);
+}
+
+/// What a parser must answer: the value, or the code with the
+/// attribute `position` or `length`.
+type Answer = Result<u128, (&'static str, Option<u64>, Option<usize>)>;
+
+/// The rules of the `8-4-4-4-12` form, written a second time. `offset`
+/// is where `text` begins in what was given, `given` is the length of
+/// what was given.
+fn model_hyphenated(text: &[u8], offset: usize, given: usize) -> Answer {
+    if text.len() != 36 {
+        return Err((codes::UUID_INVALID_LENGTH, None, Some(given)));
+    }
+    let hyphen_places = [8usize, 13, 18, 23];
+    for (index, &byte) in text.iter().enumerate() {
+        if (byte == b'-') != hyphen_places.contains(&index) {
+            return Err((codes::UUID_INVALID_FORMAT, None, None));
+        }
+    }
+    let mut value = 0u128;
+    for (index, &byte) in text.iter().enumerate() {
+        if hyphen_places.contains(&index) {
+            continue;
+        }
+        match (byte as char).to_digit(16) {
+            Some(digit) => value = value * 16 + u128::from(digit),
+            None => {
+                return Err((
+                    codes::UUID_INVALID_CHAR,
+                    Some((offset + index) as u64),
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(value)
+}
+
+/// The rules of `parse_lenient`, written a second time from its docs:
+/// braces first, then the length, then the prefix, then hyphens, then
+/// digits.
+fn model_lenient(text: &[u8]) -> Answer {
+    let given = text.len();
+    if text.first() == Some(&b'{') || text.last() == Some(&b'}') {
+        if given < 2 || text[0] != b'{' || text[given - 1] != b'}' {
+            return Err((codes::UUID_INVALID_FORMAT, None, None));
+        }
+        return model_hyphenated(&text[1..given - 1], 1, given);
+    }
+    match given {
+        36 => model_hyphenated(text, 0, given),
+        32 => {
+            if text.contains(&b'-') {
+                return Err((codes::UUID_INVALID_FORMAT, None, None));
+            }
+            let mut value = 0u128;
+            for (index, &byte) in text.iter().enumerate() {
+                match (byte as char).to_digit(16) {
+                    Some(digit) => value = value * 16 + u128::from(digit),
+                    None => return Err((codes::UUID_INVALID_CHAR, Some(index as u64), None)),
+                }
+            }
+            Ok(value)
+        }
+        45 => {
+            if !text[..9].eq_ignore_ascii_case(b"urn:uuid:") {
+                return Err((codes::UUID_INVALID_FORMAT, None, None));
+            }
+            model_hyphenated(&text[9..], 9, given)
+        }
+        _ => Err((codes::UUID_INVALID_LENGTH, None, Some(given))),
+    }
+}
+
+#[track_caller]
+fn assert_answer(result: xbase::Result<Uuid>, want: &Answer, what: &dyn std::fmt::Debug) {
+    match (result, want) {
+        (Ok(uuid), Ok(value)) => assert_eq!(uuid.to_u128(), *value, "{what:?}"),
+        (Err(error), Err((code, position, length))) => {
+            assert_eq!(error.code(), *code, "{what:?}");
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{what:?}");
+            assert_eq!(error.position(), *position, "{what:?}");
+            assert_eq!(
+                error.attr("length"),
+                length.map(Attr::from).as_ref(),
+                "{what:?}"
+            );
+            assert_eq!(
+                error.attrs().count(),
+                usize::from(position.is_some()) + usize::from(length.is_some()),
+                "{what:?}"
+            );
+        }
+        (got, want) => panic!("{what:?}: got {got:?}, want {want:?}"),
+    }
 }
 
 #[track_caller]
@@ -883,6 +983,48 @@ fn display_precision_cuts_like_a_str() {
     }
 }
 
+#[test]
+fn display_flags_are_those_of_a_str() {
+    // U51
+    // Not in the catalogue (wave 2 review, missing test 7): a precision
+    // and the flags `+`, `0` and `#`, alone and together, give exactly
+    // what the same format gives for the text as a `str`.
+    for uuid in [id(V7), Uuid::NIL, Uuid::MAX, id(V4), id(V1)] {
+        let text = uuid.to_string();
+        let text = text.as_str();
+        assert_eq!(format!("{uuid:+}"), format!("{text:+}"));
+        assert_eq!(format!("{uuid:#}"), format!("{text:#}"));
+        assert_eq!(format!("{uuid:040}"), format!("{text:040}"));
+        assert_eq!(format!("{uuid:+040}"), format!("{text:+040}"));
+        assert_eq!(format!("{uuid:+#040.7}"), format!("{text:+#040.7}"));
+        assert_eq!(format!("{uuid:.0}"), format!("{text:.0}"));
+        assert_eq!(format!("{uuid:.65535}"), format!("{text:.65535}"));
+        assert_eq!(format!("{uuid:<40.3}|"), format!("{text:<40.3}|"));
+        assert_eq!(format!("{uuid:^+40.50}|"), format!("{text:^+40.50}|"));
+        assert_eq!(format!("{uuid:>#012.4}|"), format!("{text:>#012.4}|"));
+        assert_eq!(format!("{uuid:\0^40}"), format!("{text:\0^40}"));
+        assert_eq!(format!("{uuid:é<+41.35}"), format!("{text:é<+41.35}"));
+        assert_eq!(format!("{uuid:😀>040.36}"), format!("{text:😀>040.36}"));
+        for width in 0..45 {
+            for precision in 0..40 {
+                assert_eq!(
+                    format!("{uuid:width$.precision$}"),
+                    format!("{text:width$.precision$}")
+                );
+                assert_eq!(
+                    format!("{uuid:*>+0width$.precision$}"),
+                    format!("{text:*>+0width$.precision$}")
+                );
+            }
+        }
+        // `Debug` takes no flag.
+        let debug = format!("Uuid({text})");
+        assert_eq!(format!("{uuid:+?}"), debug);
+        assert_eq!(format!("{uuid:060.3?}"), debug);
+        assert_eq!(format!("{uuid:*^60?}"), debug);
+    }
+}
+
 // ---------------------------------------------------------------- inspection
 
 #[test]
@@ -1246,6 +1388,171 @@ fn default_hash_and_eq() {
         assert!(!set.contains(&other) || other != uuid);
     }
     assert_eq!(set.len(), 1_000);
+}
+
+#[test]
+fn a_length_error_says_the_length() {
+    // U48
+    // Not in the catalogue (wave 2 review, C2): `invalid_length` has
+    // the attribute `length`, the length in bytes of what was given,
+    // as the ULID error has. A length is not content.
+    let length_of = |error: &Error| {
+        assert_length(error);
+        error.attr("length").cloned()
+    };
+    for len in (0..120usize).chain([1_000, 65_536, 1 << 20]) {
+        if matches!(len, 32 | 36 | 45) {
+            continue;
+        }
+        let text = "0".repeat(len);
+        let want = Some(Attr::from(len));
+        assert_eq!(length_of(&strict_error(text.as_bytes())), want);
+        assert_eq!(length_of(&error_of(Uuid::parse_lenient(&text))), want);
+    }
+    // The strict form refuses the lengths of the other forms too.
+    for len in [32usize, 45] {
+        let text = "0".repeat(len);
+        assert_eq!(
+            length_of(&strict_error(text.as_bytes())),
+            Some(Attr::from(len))
+        );
+    }
+    // Braces: the length is the length of the whole text.
+    for (text, len) in [
+        ("{}".to_string(), 2usize),
+        (format!("{{{}}}", id(V7).to_simple()), 34),
+        (format!("{{{V7}0}}"), 39),
+        (format!("{{urn:uuid:{V7}}}"), 47),
+        (format!("{{{}}}", "0".repeat(1 << 20)), (1 << 20) + 2),
+    ] {
+        assert_eq!(text.len(), len);
+        assert_eq!(
+            length_of(&error_of(Uuid::parse_lenient(&text))),
+            Some(Attr::from(len))
+        );
+    }
+    // Bytes, not characters.
+    let wide = format!("{}é", &V7[..35]);
+    assert_eq!((wide.chars().count(), wide.len()), (36, 37));
+    assert_eq!(
+        length_of(&strict_error(wide.as_bytes())),
+        Some(Attr::from(37usize))
+    );
+    // Slices.
+    let bytes = [7u8; 40];
+    for len in (0..=40usize).filter(|&len| len != 16) {
+        let want = Some(Attr::from(len));
+        assert_eq!(length_of(&error_of(Uuid::from_slice(&bytes[..len]))), want);
+        assert_eq!(length_of(&error_of(Uuid::try_from(&bytes[..len]))), want);
+    }
+    // The two modules answer in the same shape.
+    let uuid_error = error_of(Uuid::parse("0"));
+    let ulid_error = xbase::Ulid::parse("0").unwrap_err();
+    assert_eq!(uuid_error.attr("length"), ulid_error.attr("length"));
+    assert_eq!(
+        uuid_error.message().replace("UUID", "ULID"),
+        ulid_error.message()
+    );
+    let uuid_error = error_of(Uuid::parse(&V7.replace('f', "g")));
+    let ulid_error = xbase::Ulid::parse("01ARZ3NDEKTSV4RRFFQ69G5FAU").unwrap_err();
+    assert!(
+        uuid_error
+            .message()
+            .starts_with("the text has a byte that is not ")
+    );
+    assert!(
+        ulid_error
+            .message()
+            .starts_with("the text has a byte that is not ")
+    );
+}
+
+#[test]
+fn every_byte_at_every_place_of_every_form_against_a_model() {
+    // U48
+    // Wave 2 review, missing test 6: the nine spellings, with every
+    // byte value written over every position, one byte taken out and
+    // one put in at every position. The code, the position and the
+    // length must be the ones of the model, for the lenient and for the
+    // strict parsers.
+    let uuid = id(V7);
+    let simple = uuid.to_simple();
+    let forms = [
+        V7.to_string(),
+        simple.clone(),
+        format!("urn:uuid:{V7}"),
+        format!("{{{V7}}}"),
+        format!("URN:UUID:{{{V7}}}"),
+        format!("{{{simple}}}"),
+        format!("{{urn:uuid:{V7}}}"),
+        format!("urn:uuid:{simple}"),
+        V7.to_ascii_uppercase(),
+    ];
+    let checked = std::cell::Cell::new(0u32);
+    let check = |text: &[u8]| {
+        let strict = model_hyphenated(text, 0, text.len());
+        assert_answer(Uuid::parse_bytes(text), &strict, &text);
+        if let Ok(text) = std::str::from_utf8(text) {
+            assert_answer(Uuid::parse(text), &strict, &text);
+            assert_answer(text.parse(), &strict, &text);
+            assert_answer(Uuid::try_from(text), &strict, &text);
+            assert_answer(
+                Uuid::parse_lenient(text),
+                &model_lenient(text.as_bytes()),
+                &text,
+            );
+        }
+        checked.set(checked.get() + 1);
+    };
+    for form in &forms {
+        let form = form.as_bytes();
+        check(form);
+        for place in 0..=form.len() {
+            for byte in 0..=255u8 {
+                if place < form.len() {
+                    let mut text = form.to_vec();
+                    text[place] = byte;
+                    check(&text);
+                }
+                let mut text = form.to_vec();
+                text.insert(place, byte);
+                check(&text);
+            }
+            if place < form.len() {
+                let mut text = form.to_vec();
+                text.remove(place);
+                check(&text);
+                // A character of two bytes and one of four, over the
+                // byte and before it.
+                for wide in ["é", "😀"] {
+                    let mut text = form.to_vec();
+                    text.splice(place..place + 1, wide.bytes());
+                    check(&text);
+                    let mut text = form.to_vec();
+                    text.splice(place..place, wide.bytes());
+                    check(&text);
+                }
+            }
+        }
+    }
+    assert!(checked.get() > 180_000, "{}", checked.get());
+    // The four spellings that are read give the value.
+    for form in [&forms[0], &forms[1], &forms[2], &forms[3], &forms[8]] {
+        assert_eq!(model_lenient(form.as_bytes()), Ok(uuid.to_u128()));
+    }
+    for form in [&forms[4], &forms[5], &forms[6], &forms[7]] {
+        assert!(model_lenient(form.as_bytes()).is_err());
+    }
+
+    // Text of 1 MiB: an error at once, with its length.
+    const MIB: usize = 1 << 20;
+    for fill in ["0", "-", "{", "}", " ", "\0"] {
+        check(fill.repeat(MIB).as_bytes());
+        check(format!("{{{}}}", fill.repeat(MIB)).as_bytes());
+        check(format!("urn:uuid:{}", fill.repeat(MIB)).as_bytes());
+        check(format!("{V7}{}", fill.repeat(MIB)).as_bytes());
+    }
+    check(&vec![0xFF; MIB]);
 }
 
 // --------------------------------------------------------------------- leaks

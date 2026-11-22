@@ -30,7 +30,8 @@ impl Uuid {
     /// The checks run in this order, and the first that fails decides:
     ///
     /// 1. The text must be exactly 36 bytes long:
-    ///    `xbase.uuid.invalid_length`.
+    ///    `xbase.uuid.invalid_length`, with the length of the text in
+    ///    bytes as the attribute `length`.
     /// 2. Bytes 8, 13, 18 and 23 must be `-`, and no other byte may be:
     ///    `xbase.uuid.invalid_format`.
     /// 3. Every other byte must be a hex digit. The first that is not
@@ -55,7 +56,7 @@ impl Uuid {
     /// # Ok::<(), xbase::Error>(())
     /// ```
     pub fn parse(text: &str) -> Result<Uuid> {
-        hyphenated(text.as_bytes(), 0)
+        hyphenated(text.as_bytes(), 0, text.len())
     }
 
     /// As [`parse`](Uuid::parse), and also three more forms. Which form
@@ -81,7 +82,8 @@ impl Uuid {
     /// - `xbase.uuid.invalid_length`: the text, or the part between the
     ///   braces, has a length that none of the forms has. That is also
     ///   the answer for `{urn:uuid:...}`, for braces around 32 digits and
-    ///   for `urn:uuid:` before 32 digits.
+    ///   for `urn:uuid:` before 32 digits. The attribute `length` is the
+    ///   length in bytes of the whole text, with the braces counted.
     /// - `xbase.uuid.invalid_char`: a byte that is not a hex digit. The
     ///   attribute `position` is its byte offset in the whole text, with
     ///   the brace or prefix counted.
@@ -122,20 +124,20 @@ impl Uuid {
         let closes = text.last() == Some(&b'}');
         if opens || closes {
             return match text {
-                [b'{', inside @ .., b'}'] => hyphenated(inside, 1),
+                [b'{', inside @ .., b'}'] => hyphenated(inside, 1, text.len()),
                 _ => Err(format_error("one brace has no partner")),
             };
         }
         match text.len() {
-            HYPHENATED_LEN => hyphenated(text, 0),
+            HYPHENATED_LEN => hyphenated(text, 0, text.len()),
             SIMPLE_LEN => simple(text),
             URN_LEN => match text.split_first_chunk::<9>() {
                 Some((prefix, rest)) if prefix.eq_ignore_ascii_case(URN_PREFIX) => {
-                    hyphenated(rest, URN_PREFIX.len())
+                    hyphenated(rest, URN_PREFIX.len(), text.len())
                 }
                 _ => Err(format_error("the text does not begin with urn:uuid:")),
             },
-            _ => Err(length_error()),
+            _ => Err(length_error(text.len())),
         }
     }
 
@@ -157,7 +159,7 @@ impl Uuid {
     /// # Ok::<(), xbase::Error>(())
     /// ```
     pub fn parse_bytes(text: &[u8]) -> Result<Uuid> {
-        hyphenated(text, 0)
+        hyphenated(text, 0, text.len())
     }
 }
 
@@ -168,9 +170,11 @@ const fn is_hyphen_place(index: usize) -> bool {
 
 /// Reads the `8-4-4-4-12` form. `offset` is where `text` begins in what
 /// the caller was given; it is added to the position in an error.
-fn hyphenated(text: &[u8], offset: usize) -> Result<Uuid> {
+/// `given` is the length of what the caller was given; it is the
+/// attribute `length` of a length error.
+fn hyphenated(text: &[u8], offset: usize, given: usize) -> Result<Uuid> {
     if text.len() != HYPHENATED_LEN {
-        return Err(length_error());
+        return Err(length_error(given));
     }
     // Hyphens first: all four in place, and none anywhere else.
     for (index, &byte) in text.iter().enumerate() {
@@ -191,7 +195,7 @@ fn hyphenated(text: &[u8], offset: usize) -> Result<Uuid> {
 /// Reads 32 hex digits.
 fn simple(text: &[u8]) -> Result<Uuid> {
     if text.len() != SIMPLE_LEN {
-        return Err(length_error());
+        return Err(length_error(text.len()));
     }
     if text.contains(&b'-') {
         return Err(format_error("a hyphen in the form without hyphens"));
@@ -215,11 +219,14 @@ fn push_digit(value: u128, byte: u8, position: usize) -> Result<u128> {
     }
 }
 
-fn length_error() -> Error {
+/// `given` is the length in bytes of the whole text the caller gave,
+/// braces and all. A length is not content, so it may be shown.
+fn length_error(given: usize) -> Error {
     Error::invalid_input(
         codes::UUID_INVALID_LENGTH,
         "the text does not have the length of a UUID",
     )
+    .with_attr("length", given)
 }
 
 fn format_error(message: &'static str) -> Error {

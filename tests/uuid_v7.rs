@@ -10,6 +10,10 @@
 //! poisoned lock) need a look inside and are unit tests in
 //! `src/uuid/v7.rs`; what can be seen from outside is tested here too.
 //! Items U43 to U45 are not in the catalogue; this package added them.
+//! U49 and U50 were added after the wave 2 review. U46 and U47 (what a
+//! generator does in the child of a `fork`) are unit tests in
+//! `src/uuid/v7.rs`: std has no `fork`, so the state is copied by hand
+//! there and the ID of the running program is given by the test.
 
 mod common;
 
@@ -578,6 +582,207 @@ fn random_clocks_never_break_the_order() {
     // Both errors were met, many times.
     assert!(too_far > 1_000, "{too_far}");
     assert!(exhausted > 1_000, "{exhausted}");
+}
+
+/// The state step of proposal 5.3, written a second time: the state is
+/// the time and the counter of the last UUID, or nothing.
+fn model(state: &mut Option<(u64, u16)>, now: u64, bytes: [u8; 10]) -> Result<u128, &'static str> {
+    if now > LAST_MILLIS {
+        return Err(codes::CLOCK_TOO_FAR);
+    }
+    let seed = (u16::from(bytes[0]) * 256 + u16::from(bytes[1])) % 0x800;
+    let (time, counter) = match *state {
+        None => (now, seed),
+        Some((last, _)) if now > last => (now, seed),
+        Some((last, counter)) if counter < 0xFFF => (last, counter + 1),
+        Some((last, _)) if last == LAST_MILLIS => return Err(codes::UUID_EXHAUSTED),
+        Some((last, _)) => (last + 1, seed),
+    };
+    *state = Some((time, counter));
+    let mut rand_b = 0u128;
+    for &byte in &bytes[2..] {
+        rand_b = rand_b * 256 + u128::from(byte);
+    }
+    rand_b %= 1 << 62;
+    Ok((u128::from(time) << 80)
+        + (7u128 << 76)
+        + (u128::from(counter) << 64)
+        + (2u128 << 62)
+        + rand_b)
+}
+
+#[test]
+fn random_steps_agree_with_a_model_bit_for_bit() {
+    // U49
+    // Not in the catalogue (wave 2 review, missing test 3): random
+    // walks of the clock from ordinary and from border states. Every
+    // call gives exactly the 128 bits of the model, or its error, and
+    // an error leaves the generator where it was.
+    let mut rng = Rng::new(common::DEFAULT_SEED ^ 0x49);
+    let (mut ok, mut exhausted, mut too_far, mut rollovers) = (0u32, 0u32, 0u32, 0u32);
+    let border_times = [0, 1, 2, LAST_MILLIS - 2, LAST_MILLIS - 1, LAST_MILLIS];
+    let border_counters = [0u16, 1, 0x7FE, 0x7FF, 0x800, 0xFFD, 0xFFE, 0xFFF];
+    for walk in 0..600u64 {
+        let mut generator = UuidV7Generator::new();
+        let mut state = None;
+        let mut last: Option<Uuid> = None;
+        // Two walks in three begin at a border state.
+        if walk % 3 != 0 {
+            let time = border_times[(walk % 6) as usize];
+            let counter = border_counters[((walk / 6) % 8) as usize];
+            let (at, uuid) = generator_at(time, counter);
+            generator = at;
+            state = Some((time, counter));
+            last = Some(uuid);
+        }
+        let mut clock = match walk % 5 {
+            0 => 0,
+            1 => LAST_MILLIS - rng.below(3),
+            2 => rng.below(1 << 48),
+            _ => state.map_or(1_645_557_742_000, |(time, _)| time),
+        };
+        for step in 0..400 {
+            clock = match rng.below(12) {
+                0..=4 => clock,
+                5 => clock.saturating_add(1),
+                6 => clock.saturating_sub(1),
+                7 => clock.saturating_sub(157_680_000_000),
+                8 => *rng.pick(&[0, 1, LAST_MILLIS - 1, LAST_MILLIS, 1 << 48, u64::MAX]),
+                9 => rng.below(1 << 48),
+                _ => clock.saturating_add(rng.below(3)),
+            };
+            let mut bytes = [0u8; 10];
+            rng.fill(&mut bytes);
+            match rng.below(4) {
+                0 => bytes[..2].copy_from_slice(&[0xFF, 0xFF]),
+                1 => bytes[..2].copy_from_slice(&[0xF7, 0xFE]),
+                2 => bytes[..2].copy_from_slice(&[0, 0]),
+                _ => {}
+            }
+            let before = format!("{generator:?}");
+            let counter_before = state.map(|(_, counter)| counter);
+            let got = generator.next_from_parts(clock, bytes);
+            let want = model(&mut state, clock, bytes);
+            match (got, want) {
+                (Ok(uuid), Ok(value)) => {
+                    assert_eq!(uuid.to_u128(), value, "walk {walk} step {step}");
+                    assert_v7(uuid);
+                    if let Some(last) = last {
+                        assert!(uuid > last, "walk {walk} step {step}");
+                        assert!(uuid.to_string() > last.to_string());
+                        if counter_before == Some(0xFFF) && time_of(uuid) == time_of(last) + 1 {
+                            rollovers += 1;
+                        }
+                    }
+                    last = Some(uuid);
+                    ok += 1;
+                }
+                (Err(error), Err(code)) => {
+                    assert_eq!(error.code(), code, "walk {walk} step {step}");
+                    assert_eq!(format!("{generator:?}"), before);
+                    if code == codes::UUID_EXHAUSTED {
+                        exhausted += 1;
+                    } else {
+                        too_far += 1;
+                    }
+                }
+                (got, want) => panic!("walk {walk} step {step}: {got:?} against {want:?}"),
+            }
+        }
+    }
+    assert!(ok > 100_000, "{ok}");
+    assert!(exhausted > 1_000, "{exhausted}");
+    assert!(too_far > 1_000, "{too_far}");
+    assert!(rollovers > 10, "{rollovers}");
+}
+
+#[test]
+fn every_input_bit_has_one_place() {
+    // U50
+    // Not in the catalogue (wave 2 review, missing test 5): each of the
+    // 80 random bits is flipped alone. No input bit reaches two output
+    // bits, and no two input bits reach the same one.
+    let base = [0x35, 0xA6, 0x5C, 0xC3, 0x3C, 0x0F, 0xF0, 0x69, 0x96, 0xAA];
+    let make = |bytes: [u8; 10], new_millisecond: bool| {
+        let mut generator = UuidV7Generator::new();
+        generator.next_from_parts(1_000, [0x11; 10]).unwrap();
+        let clock = if new_millisecond { 1_001 } else { 1_000 };
+        generator.next_from_parts(clock, bytes).unwrap().to_u128()
+    };
+    for new_millisecond in [true, false] {
+        let plain = make(base, new_millisecond);
+        let mut seen = 0u128;
+        for bit in 0..80 {
+            let mut bytes = base;
+            bytes[bit / 8] ^= 0x80 >> (bit % 8);
+            let changed = make(bytes, new_millisecond) ^ plain;
+            // Where the bit must land. The top two bits of the third
+            // byte are dropped (the variant takes their place).
+            let want: u128 = match bit {
+                // The first five bits are not part of the 11-bit seed.
+                0..=4 => 0,
+                // The seed: used on a new millisecond only.
+                5..=15 if new_millisecond => 1 << (64 + 15 - bit),
+                5..=15 => 0,
+                16 | 17 => 0,
+                _ => 1 << (79 - bit),
+            };
+            assert_eq!(
+                changed, want,
+                "bit {bit}, new millisecond: {new_millisecond}"
+            );
+            assert_eq!(seen & changed, 0, "bit {bit} shares a place");
+            seen |= changed;
+        }
+        // All of rand_b is reached, and on a new millisecond the low 11
+        // bits of the counter; time, version and variant never are.
+        let rand_b = (1u128 << 62) - 1;
+        let seed = 0x7FFu128 << 64;
+        assert_eq!(
+            seen,
+            if new_millisecond {
+                rand_b | seed
+            } else {
+                rand_b
+            }
+        );
+    }
+
+    // The stateless form: 12 bits of the first two bytes and 62 of the
+    // rest, each in its own place; every time bit in its own place.
+    let plain = Uuid::v7_from_parts(0, base).unwrap().to_u128();
+    let mut seen = 0u128;
+    for bit in 0..80 {
+        let mut bytes = base;
+        bytes[bit / 8] ^= 0x80 >> (bit % 8);
+        let changed = Uuid::v7_from_parts(0, bytes).unwrap().to_u128() ^ plain;
+        let want: u128 = match bit {
+            0..=3 | 16 | 17 => 0,
+            4..=15 => 1 << (64 + 15 - bit),
+            _ => 1 << (79 - bit),
+        };
+        assert_eq!(changed, want, "bit {bit}");
+        seen |= changed;
+    }
+    assert_eq!(seen, ((1u128 << 62) - 1) | (0xFFFu128 << 64));
+    for bit in 0..48 {
+        let with_time = Uuid::v7_from_parts(1 << bit, base).unwrap().to_u128();
+        assert_eq!(with_time ^ plain, 1u128 << (80 + bit));
+    }
+
+    // Versions 4 and 8 from bytes: six fixed bits, every other bit as
+    // given.
+    let mut rng = Rng::new(common::DEFAULT_SEED ^ 0x50);
+    let fixed: u128 = (0xFu128 << 76) | (0x3u128 << 62);
+    for _ in 0..20_000 {
+        let value = rng.next_u128();
+        let v4 = Uuid::v4_from_bytes(value.to_be_bytes()).to_u128();
+        let v8 = Uuid::v8_from_bytes(value.to_be_bytes()).to_u128();
+        assert_eq!(v4 & !fixed, value & !fixed);
+        assert_eq!(v8 & !fixed, value & !fixed);
+        assert_eq!(v4 & fixed, (0x4u128 << 76) | (0x2u128 << 62));
+        assert_eq!(v8 & fixed, (0x8u128 << 76) | (0x2u128 << 62));
+    }
 }
 
 #[test]

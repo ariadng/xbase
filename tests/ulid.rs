@@ -4,7 +4,10 @@
 
 //! `xbase::Ulid` and `UlidGenerator`: catalogue 7.8 of the proposal
 //! (L1 to L22), the vectors of 8.3, and the cases found while the
-//! package was written (L23 to L25).
+//! package was written (L23 to L25). L31 was added after the wave 2
+//! review; L26 to L30 (failing sources, the child of a `fork`, the
+//! poisoned lock, the far ends of the clock) need a look inside and are
+//! unit tests in `src/ulid/monotonic.rs`.
 //!
 //! The tests here have their own copy of the alphabet and their own
 //! slow codec. A test must not ask the library what the library should
@@ -1022,6 +1025,63 @@ fn monotonic_is_in_order_across_threads() {
     assert!(texts.windows(2).all(|pair| pair[0] < pair[1]));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_call_that_began_after_another_returned_gives_the_larger_id() {
+    // L18
+    // Wave 2 review, missing test 4. The calls run freely here, with no
+    // lock of the test around them. A shared counter is read before and
+    // after each call: if call A got its "after" number before call B
+    // got its "before" number, A had returned before B began, and B's
+    // ID must be the larger one.
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let ticket = Arc::new(AtomicU64::new(0));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let ticket = Arc::clone(&ticket);
+            std::thread::spawn(move || {
+                (0..4_000)
+                    .map(|_| {
+                        let before = ticket.fetch_add(1, Ordering::SeqCst);
+                        let id = Ulid::monotonic().unwrap();
+                        let after = ticket.fetch_add(1, Ordering::SeqCst);
+                        (id, before, after)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let mut calls: Vec<(Ulid, u64, u64)> = handles
+        .into_iter()
+        .flat_map(|handle| handle.join().unwrap())
+        .collect();
+    assert_eq!(calls.len(), 32_000);
+    calls.sort();
+    assert!(calls.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    // In the order of the IDs, from the largest down: no larger ID may
+    // come from a call that had returned before this call began.
+    let mut earliest_return_above = u64::MAX;
+    let mut with_a_call_before = 0u32;
+    for &(id, before, after) in calls.iter().rev() {
+        assert!(
+            earliest_return_above > before,
+            "{id} was made after a call that returned a larger ID"
+        );
+        earliest_return_above = earliest_return_above.min(after);
+    }
+    // The check had something to check: nearly every call began after
+    // some other call had returned.
+    let mut earliest_return = u64::MAX;
+    for &(_, before, after) in &calls {
+        if earliest_return < before {
+            with_a_call_before += 1;
+        }
+        earliest_return = earliest_return.min(after);
+    }
+    assert!(with_a_call_before > 31_000, "{with_a_call_before}");
+}
+
 // ---------------------------------------------------------------------
 // Order, bytes, conversions, printing
 // ---------------------------------------------------------------------
@@ -1134,6 +1194,56 @@ fn display_honours_width_fill_and_precision() {
     assert_eq!(format!("{id:5}"), SPEC);
     assert_eq!(format!("{id:.10}"), "01ARZ3NDEK");
     assert_eq!(format!("{id:<12.10}|"), "01ARZ3NDEK  |");
+}
+
+#[test]
+fn display_flags_are_those_of_a_str() {
+    // L31
+    // Not in the catalogue (wave 2 review, missing test 7): a precision
+    // and the flags `+`, `0` and `#`, alone and together, give exactly
+    // what the same format gives for the text as a `str`. The UUID test
+    // U51 uses the same formats.
+    for id in [
+        Ulid::parse(SPEC).unwrap(),
+        Ulid::MIN,
+        Ulid::MAX,
+        Ulid::from_parts(1, 1).unwrap(),
+        Ulid::from_u128(u128::MAX / 3),
+    ] {
+        let text = id.to_string();
+        let text = text.as_str();
+        assert_eq!(format!("{id:+}"), format!("{text:+}"));
+        assert_eq!(format!("{id:#}"), format!("{text:#}"));
+        assert_eq!(format!("{id:030}"), format!("{text:030}"));
+        assert_eq!(format!("{id:+030}"), format!("{text:+030}"));
+        assert_eq!(format!("{id:+#030.7}"), format!("{text:+#030.7}"));
+        assert_eq!(format!("{id:.0}"), format!("{text:.0}"));
+        assert_eq!(format!("{id:.65535}"), format!("{text:.65535}"));
+        assert_eq!(format!("{id:<30.3}|"), format!("{text:<30.3}|"));
+        assert_eq!(format!("{id:^+30.50}|"), format!("{text:^+30.50}|"));
+        assert_eq!(format!("{id:>#012.4}|"), format!("{text:>#012.4}|"));
+        assert_eq!(format!("{id:\0^30}"), format!("{text:\0^30}"));
+        assert_eq!(format!("{id:é<+31.25}"), format!("{text:é<+31.25}"));
+        assert_eq!(format!("{id:😀>030.26}"), format!("{text:😀>030.26}"));
+        for width in 0..35 {
+            for precision in 0..30 {
+                assert_eq!(
+                    format!("{id:width$.precision$}"),
+                    format!("{text:width$.precision$}")
+                );
+                assert_eq!(
+                    format!("{id:*>+0width$.precision$}"),
+                    format!("{text:*>+0width$.precision$}")
+                );
+            }
+        }
+        // `Debug` takes no flag.
+        let debug = format!("Ulid({text})");
+        assert_eq!(format!("{id:+?}"), debug);
+        assert_eq!(format!("{id:#?}"), debug);
+        assert_eq!(format!("{id:060.3?}"), debug);
+        assert_eq!(format!("{id:*^60?}"), debug);
+    }
 }
 
 // ---------------------------------------------------------------------

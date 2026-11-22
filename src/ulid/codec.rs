@@ -146,7 +146,7 @@ fn decode(text: &[u8], lenient: bool) -> Result<Ulid> {
     let Ok(symbols) = <&[u8; TEXT_LEN]>::try_from(text) else {
         return Err(Error::invalid_input(
             codes::ULID_INVALID_LENGTH,
-            "the text of a ULID is 26 characters long",
+            "the text does not have the length of a ULID",
         )
         .with_attr("length", text.len()));
     };
@@ -156,7 +156,7 @@ fn decode(text: &[u8], lenient: bool) -> Result<Ulid> {
         let Some(digit) = crockford_value(symbol, lenient) else {
             return Err(Error::invalid_input(
                 codes::ULID_INVALID_CHAR,
-                "a character that is not in the ULID alphabet",
+                "the text has a byte that is not in the ULID alphabet",
             )
             .with_attr("position", position));
         };

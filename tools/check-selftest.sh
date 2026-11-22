@@ -292,6 +292,64 @@ pub(crate) fn zz_bad(a: &[u8]) {
 EOF
 must_fail "std::process through a braced use list with renames" "no std::process, exit or abort"
 
+# Wave 2 review, C1: the line `std::process::id()` is let through in
+# src/uuid/v7.rs and nowhere else, and nothing else of std::process is
+# let through there.
+PROCESS_RULE="no std::process, exit or abort"
+V7_ANCHOR='const COUNTER_MAX: u16 = 0x0FFF;'
+
+fresh
+if [ "$(grep -c -x '    std::process::id()' "$W/src/uuid/v7.rs")" -ne 1 ]; then
+    echo "selftest: src/uuid/v7.rs no longer holds exactly one line 'std::process::id()'; update these cases"
+fi
+
+fresh; probe <<'EOF'
+pub(crate) fn zz_bad() -> u32 {
+    std::process::id()
+}
+EOF
+must_fail "the program ID read in another module" "$PROCESS_RULE"
+
+fresh; probe src/uuid/zz_probe.rs <<'EOF'
+pub(crate) fn zz_bad() -> u32 {
+    std::process::id()
+}
+EOF
+must_fail "the program ID read in another file of uuid" "$PROCESS_RULE"
+
+fresh; insert_after src/ulid/monotonic.rs 'use crate::uuid::program_id;' 'pub(crate) fn zz_bad() -> u32 {\n    std::process::id()\n}'
+must_fail "the program ID read in ulid/monotonic.rs" "$PROCESS_RULE"
+
+fresh; insert_after src/uuid/v7.rs "$V7_ANCHOR" 'pub(crate) fn zz_bad() {\n    std::process::exit(3)\n}'
+must_fail "std::process::exit in the exempt file" "$PROCESS_RULE"
+
+fresh; insert_after src/uuid/v7.rs "$V7_ANCHOR" 'pub(crate) fn zz_bad() {\n    std::process::abort()\n}'
+must_fail "std::process::abort in the exempt file" "$PROCESS_RULE"
+
+fresh; insert_after src/uuid/v7.rs "$V7_ANCHOR" 'pub(crate) fn zz_bad() -> bool {\n    std::process::Command::new(\"true\").status().is_ok()\n}'
+must_fail "std::process::Command in the exempt file" "$PROCESS_RULE"
+
+fresh; insert_after src/uuid/v7.rs "$V7_ANCHOR" 'use std::process;'
+must_fail "an import of std::process in the exempt file" "$PROCESS_RULE"
+
+fresh; insert_after src/uuid/v7.rs "$V7_ANCHOR" 'use std::process::id as zz_id;'
+must_fail "an import of std::process::id in the exempt file" "$PROCESS_RULE"
+
+fresh; insert_after src/uuid/v7.rs "$V7_ANCHOR" 'pub(crate) fn zz_bad() -> u32 {\n    std::process::id() + 1\n}'
+must_fail "the program ID read with more on its line" "$PROCESS_RULE"
+
+fresh; insert_after src/uuid/v7.rs "$V7_ANCHOR" 'pub(crate) fn zz_bad() -> u32 {\n    std::process::id(); std::process::exit(3)\n}'
+must_fail "the program ID read followed by an exit on its line" "$PROCESS_RULE"
+
+fresh; insert_after src/uuid/v7.rs "$V7_ANCHOR" 'pub(crate) fn zz_bad() -> u32 { std::process::id() }'
+must_fail "the program ID read on one line with its function" "$PROCESS_RULE"
+
+fresh; insert_after src/uuid/v7.rs "$V7_ANCHOR" 'pub(crate) const ZZ: &str = \"the process\";'
+must_fail "the word in a string of the exempt file" "$PROCESS_RULE"
+
+fresh; insert_after src/uuid/v7.rs "$V7_ANCHOR" 'pub(crate) fn zz_fine() -> u32 {\n    std::process::id()\n}'
+must_pass "the exact line a second time in the exempt file"
+
 fresh; probe <<'EOF'
 pub(crate) fn zz_bad() {
     std::panic::panic_any(1u8);
