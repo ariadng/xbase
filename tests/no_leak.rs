@@ -849,7 +849,7 @@ fn a_secret_is_never_in_its_debug_form() {
                 format!("{v:>60.3?}"),
                 format!("{:?}", Some(v)),
                 format!("{:#?}", (v, v)),
-                format!("{:?}", [v.clone()]),
+                format!("{:?}", vec![v.clone(), v.clone()]),
             ];
             for form in &forms {
                 assert_no_secret("Debug", form);
@@ -928,11 +928,14 @@ fn a_secret_is_never_in_an_error_built_from_it() {
     }
 }
 
+/// A name, a logger, and a function that gives what the logger wrote.
+type Written = (String, Logger, Box<dyn Fn() -> String>);
+
 /// A logger of each kind, with what it wrote: the two formats, each
 /// into memory and through a writer, with the default settings and with
 /// key redaction turned off (a `Secret` must not need it).
-fn every_logger() -> Vec<(String, Logger, Box<dyn Fn() -> String>)> {
-    let mut loggers: Vec<(String, Logger, Box<dyn Fn() -> String>)> = Vec::new();
+fn every_logger() -> Vec<Written> {
+    let mut loggers: Vec<Written> = Vec::new();
     for json in [false, true] {
         let memory = if json {
             MemorySink::json()
