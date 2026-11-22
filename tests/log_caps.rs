@@ -593,11 +593,17 @@ fn a_value_cap_of_zero_and_one_past_any_limit() {
     let fields = [Field::new("k", Value::Display(&flood))];
     let line = text_line(Some(usize::MAX), "t", &"m", &fields);
     // About 65 500 bytes fill the line; the writer stops there, below
-    // the cap.
-    assert!(taken.load(Ordering::Relaxed) <= 65_536);
-    assert_eq!(calls.load(Ordering::Relaxed), 70_000);
-    // Such a value is longer than a line can be, so it is left out.
-    assert_eq!(line, "INFO  t \"m\" fields_dropped=1\n");
+    // the cap. The value is asked for its text twice: once to see
+    // whether it fits whole, once to write it cut.
+    assert!(taken.load(Ordering::Relaxed) <= 2 * 65_536);
+    assert_eq!(calls.load(Ordering::Relaxed), 2 * 70_000);
+    // Such a value is longer than a line can be. It is cut to the room
+    // the line has (G76, defect D2 of the edge-case audit; it used to
+    // be left out with its key).
+    let head = "INFO  t \"m\" k=\"";
+    let kept = FIELD_LIMIT - head.len() - 1 - "[format error]".len();
+    assert_eq!(line, format!("{head}{}{CUT}\"\n", "x".repeat(kept)));
+    assert!(line.len() <= FIELD_LIMIT + 1);
 }
 
 // ---------------------------------------------------------------------
@@ -690,7 +696,7 @@ fn a_value_that_writes_until_it_is_refused_does_end() {
 }
 
 #[test]
-fn a_value_that_would_fill_the_line_is_stopped_early_and_left_out() {
+fn a_value_that_would_fill_the_line_is_stopped_early_and_cut() {
     // With the largest value cap, a value of control characters grows
     // past the line before it reaches its own cap. The writer stops
     // taking text as soon as the line is too long.
@@ -716,20 +722,27 @@ fn a_value_that_would_fill_the_line_is_stopped_early_and_left_out() {
                 Field::new("after", 1.to_value()),
             ];
             let (line, parsed) = json_line(Some(65_536), "t", &"m", &fields);
-            assert_eq!(
-                line,
+            // The field that does not fit is set aside; the one after
+            // it is written first (finding B9 of the wave 1 review), and
+            // then the long one, cut to the room that is left (G76,
+            // defect D2 of the edge-case audit).
+            assert!(line.starts_with(
                 "{\"level\":\"info\",\"target\":\"t\",\"msg\":\"m\",\"first\":\"kept\",\
-                 \"after\":1,\"fields_dropped\":1}\n"
-            );
-            // Only the field that does not fit is left out; the one
-            // after it is written (finding B9 of the wave 1 review).
-            assert_eq!(parsed.get("k"), None);
-            // Bytes taken, as escaped text, are about one line: not
-            // 200 000 pieces, and not the 65 536 bytes of the cap times
-            // six.
+                 \"after\":1,\"k\":\""
+            ));
+            assert!(line.ends_with(&format!("{CUT}\"}}\n")));
+            assert!(line.len() <= FIELD_LIMIT + 2);
+            assert!(line.len() > FIELD_LIMIT - 40);
+            assert_eq!(parsed.get("fields_dropped"), None);
+            let shown = parsed.get("k").and_then(Json::as_str).unwrap();
+            let shown = shown.strip_suffix(CUT).unwrap();
+            assert!(shown.chars().all(|c| piece.contains(c)));
+            // Bytes taken, as escaped text, are about one line for each
+            // of the two times the value is asked: not 200 000 pieces,
+            // and not the 65 536 bytes of the cap times six.
             let escaped = taken.load(Ordering::Relaxed) * growth;
-            assert!(escaped <= LINE_MAX as u64 + 64, "{escaped}");
-            assert!(escaped >= FIELD_LIMIT as u64 - 200, "{escaped}");
+            assert!(escaped <= 2 * (LINE_MAX as u64 + 64), "{escaped}");
+            assert!(escaped >= 2 * (FIELD_LIMIT as u64 - 200), "{escaped}");
         }
     }
 }
@@ -907,11 +920,14 @@ fn a_field_named_like_the_count_cannot_take_its_place() {
 }
 
 #[test]
-fn a_record_longer_than_a_line_loses_whole_fields() {
+fn a_record_longer_than_a_line_keeps_whole_fields_and_cuts_one() {
     // G33
-    // All 64 fields are of one size here, so the ones that do not fit
-    // are the last ones. What happens to a small field after a large
-    // one is in `later_fields_survive_hostile_earlier_values`.
+    // All 64 fields are of one size here, so the ones that fit whole
+    // are the first ones. The first that does not is written after
+    // them, cut to the room that is left (defect D2 of the edge-case
+    // audit; before, it was left out whole). The rest find no room and
+    // are counted. What happens to a small field after a large one is
+    // in `later_fields_survive_hostile_earlier_values`.
     let names: Vec<String> = (0..64).map(|n| format!("k{n:02}")).collect();
     // Sixty-four values of 2 048 bytes are twice a line.
     let samples = [
@@ -932,30 +948,39 @@ fn a_record_longer_than_a_line_loses_whole_fields() {
         // cap when its escaped form is longer than that).
         let (_, alone) = json_line(None, "t", &"m", &[Field::new("k", Value::Str(value))]);
         let expected = alone.get("k").unwrap().clone();
+        let whole_text = expected.as_str().unwrap();
+        let whole_text = whole_text.strip_suffix(CUT).unwrap_or(whole_text);
         let (line, parsed) = json_line(None, "t", &"m", &fields);
         assert!(line.len() <= LINE_MAX);
         let keys = parsed.keys();
-        let written = keys.len() - 4;
-        assert!(written > 0 && written < 64, "{written}");
-        // The fields that are there are the first ones, and each is
-        // whole: the cut is between two fields.
+        // The fields that are whole are the first ones.
         assert_eq!(keys[..3], ["level", "target", "msg"]);
-        for (n, key) in keys[3..3 + written].iter().enumerate() {
+        let whole = keys[3..]
+            .iter()
+            .take_while(|key| parsed.get(key) == Some(&expected))
+            .count();
+        assert!(whole > 0 && whole < 63, "{whole}");
+        for (n, key) in keys[3..3 + whole].iter().enumerate() {
             assert_eq!(*key, names[n]);
-            assert_eq!(parsed.get(key), Some(&expected));
         }
-        assert_eq!(keys[3 + written], "fields_dropped");
+        // Then the next field, cut to what was left: a shorter start of
+        // the same text, and the mark.
+        assert_eq!(keys[3 + whole], names[whole]);
+        let cut = parsed.get(&names[whole]).and_then(Json::as_str).unwrap();
+        let cut = cut.strip_suffix(CUT).expect("the cut field has no mark");
+        assert!(cut.len() < whole_text.len());
+        assert!(whole_text.starts_with(cut));
+        assert_eq!(keys[3 + whole + 1], "fields_dropped");
+        assert_eq!(keys.len(), 3 + whole + 2);
         assert_eq!(
             parsed.get("fields_dropped").and_then(Json::as_u64),
-            Some(64 - written as u64)
+            Some(64 - whole as u64 - 1)
         );
-        // No field was left out that would have fit.
-        let tail = format!(",\"fields_dropped\":{}}}\n", 64 - written);
+        // The line is full: no room was given away.
+        let tail = format!(",\"fields_dropped\":{}}}\n", 64 - whole - 1);
         let used = line.len() - tail.len();
-        let one_field =
-            (used - "{\"level\":\"info\",\"target\":\"t\",\"msg\":\"m\"".len()) / written;
         assert!(used <= FIELD_LIMIT);
-        assert!(used + one_field > FIELD_LIMIT, "{used} + {one_field}");
+        assert!(used > FIELD_LIMIT - 40, "{used}");
 
         let line = text_line(None, "t", &"m", &fields);
         assert!(line.len() <= LINE_MAX);
@@ -966,16 +991,22 @@ fn a_record_longer_than_a_line_loses_whole_fields() {
             .expect("no count of dropped fields");
         let dropped: usize = count.parse().unwrap();
         let written = 64 - dropped;
-        assert!(written > 0 && written < 64);
+        assert!(written > 1 && written < 64);
         assert!(body.len() <= FIELD_LIMIT);
-        let one_field = (body.len() - "INFO  t \"m\"".len()) / written;
-        assert!(body.len() + one_field > FIELD_LIMIT);
-        // The last field that is there is whole: it ends as a value ends.
+        assert!(body.len() > FIELD_LIMIT - 40, "{}", body.len());
+        // The last field that is there is the cut one: it ends with the
+        // mark and a quote. The one before it is whole: it ends as a
+        // value ends.
+        assert!(body.ends_with(&format!("{CUT}\"")));
         let last = format!(" {}=", names[written - 1]);
-        let (_, last_value) = body.rsplit_once(&last).expect("the last field is missing");
+        let (before, _) = body.rsplit_once(&last).expect("the last field is missing");
+        let last_whole = format!(" {}=", names[written - 2]);
+        let (_, whole_value) = before
+            .rsplit_once(&last_whole)
+            .expect("the last whole field is missing");
         let full = text_line(None, "t", &"m", &[Field::new("k", Value::Str(value))]);
         assert_eq!(
-            last_value,
+            whole_value,
             full.strip_prefix("INFO  t \"m\" k=")
                 .unwrap()
                 .trim_end_matches('\n')
@@ -998,7 +1029,11 @@ fn the_line_limit_to_the_byte() {
     );
     assert_eq!(line.len(), FIELD_LIMIT + 1);
     assert_eq!(line, format!("{head}{fits}\n"));
-    // One byte more and the field does not fit: it is left out whole.
+    // One byte more and the field does not fit whole. It is cut to the
+    // room there is: two quotes and the longest mark (14 bytes) must
+    // fit after what is kept (G76, defect D2 of the edge-case audit;
+    // before, the field was left out with its key).
+    let reserve = 2 + "[format error]".len();
     let over = "v".repeat(FIELD_LIMIT - head.len() + 1);
     let line = text_line(
         Some(65_536),
@@ -1006,10 +1041,11 @@ fn the_line_limit_to_the_byte() {
         &"m",
         &[Field::new("k", Value::Str(&over))],
     );
-    assert_eq!(line, "INFO  t \"m\" fields_dropped=1\n");
-    // Only that field goes. The fields before it stay, and the fields
-    // after it are written when they fit (finding B9 of the wave 1
-    // review; before, every field after it was lost).
+    let kept = "v".repeat(FIELD_LIMIT - head.len() - reserve);
+    assert_eq!(line, format!("{head}\"{kept}{CUT}\"\n"));
+    // The fields before it stay, the fields after it are written
+    // first (finding B9 of the wave 1 review; before that, every field
+    // after it was lost), and then the long one, cut.
     let fields = [
         Field::new("a", 1.to_value()),
         Field::new("k", Value::Str(&over)),
@@ -1017,7 +1053,9 @@ fn the_line_limit_to_the_byte() {
         Field::new("c", 3.to_value()),
     ];
     let line = text_line(Some(65_536), "t", &"m", &fields);
-    assert_eq!(line, "INFO  t \"m\" a=1 b=2 c=3 fields_dropped=1\n");
+    let head_abc = "INFO  t \"m\" a=1 b=2 c=3 k=";
+    let kept = "v".repeat(FIELD_LIMIT - head_abc.len() - reserve);
+    assert_eq!(line, format!("{head_abc}\"{kept}{CUT}\"\n"));
 
     // The same for JSON.
     let head = "{\"level\":\"info\",\"target\":\"t\",\"msg\":\"m\",\"k\":\"";
@@ -1032,15 +1070,17 @@ fn the_line_limit_to_the_byte() {
     assert_eq!(line, format!("{head}{fits}\"}}\n"));
     let over = "v".repeat(FIELD_LIMIT - head.len());
     let (line, _) = json_line(Some(65_536), "t", &"m", &fields_with(&over));
-    assert_eq!(
-        line,
-        "{\"level\":\"info\",\"target\":\"t\",\"msg\":\"m\",\"a\":1,\"b\":2,\"c\":3,\
-         \"fields_dropped\":1}\n"
-    );
+    let head_abc =
+        "{\"level\":\"info\",\"target\":\"t\",\"msg\":\"m\",\"a\":1,\"b\":2,\"c\":3,\"k\":\"";
+    let kept = "v".repeat(FIELD_LIMIT - head_abc.len() - 1 - "[format error]".len());
+    assert_eq!(line, format!("{head_abc}{kept}{CUT}\"}}\n"));
+    assert!(line.len() <= FIELD_LIMIT + 2);
 
     // Room that a large field could not use is there for a later one:
-    // a value one byte too long is left out, and a value that fits to
-    // the byte, after it, is written.
+    // a value one byte too long is set aside, and a value that fits to
+    // the byte, after it, is written. Then nothing is left for the
+    // first one, not even for its key and a mark, so it is lost, and so
+    // is the number after it.
     let head = "INFO  t \"m\" b=";
     let exact = "v".repeat(FIELD_LIMIT - head.len());
     let over = "v".repeat(FIELD_LIMIT - head.len() + 1);
@@ -1065,9 +1105,11 @@ fn fields_with(big: &str) -> [Field<'_>; 4] {
 
 #[test]
 fn both_reasons_to_drop_fields_are_counted_together() {
-    // 100 fields; the third is too long for the line. 37 are left out:
-    // 36 past the 64th, and the third. (Before finding B9 of the wave 1
-    // review was fixed, every field from the third on was lost: 98.)
+    // 100 fields; the third is too long for the line. 36 are left out,
+    // the ones past the 64th. The third is written last, cut. (Before
+    // finding B9 of the wave 1 review was fixed, every field from the
+    // third on was lost: 98. Before defect D2 of the edge-case audit
+    // was fixed, the third was lost too: 37.)
     let big = "v".repeat(65_536);
     let names: Vec<String> = (0..100).map(|n| format!("k{n}")).collect();
     let fields: Vec<Field<'_>> = names
@@ -1085,15 +1127,19 @@ fn both_reasons_to_drop_fields_are_counted_together() {
     let kept: Vec<usize> = (0..64).filter(|n| *n != 2).collect();
     let line = text_line(Some(65_536), "t", &"m", &fields);
     let shown: String = kept.iter().map(|n| format!(" k{n}=true")).collect();
-    assert_eq!(line, format!("INFO  t \"m\"{shown} fields_dropped=37\n"));
-    let (line, _) = json_line(Some(65_536), "t", &"m", &fields);
-    let shown: String = kept.iter().map(|n| format!(",\"k{n}\":true")).collect();
+    let start = format!("INFO  t \"m\"{shown} k2=\"vvv");
+    assert!(line.starts_with(&start), "{}", &line[..start.len()]);
+    assert!(line.ends_with(&format!("vvv{CUT}\" fields_dropped=36\n")));
     assert_eq!(
-        line,
-        format!(
-            "{{\"level\":\"info\",\"target\":\"t\",\"msg\":\"m\"{shown},\"fields_dropped\":37}}\n"
-        )
+        line.matches('v').count() + start.len() - 3,
+        FIELD_LIMIT - 15
     );
+    let (line, parsed) = json_line(Some(65_536), "t", &"m", &fields);
+    let shown: String = kept.iter().map(|n| format!(",\"k{n}\":true")).collect();
+    let start = format!("{{\"level\":\"info\",\"target\":\"t\",\"msg\":\"m\"{shown},\"k2\":\"vvv");
+    assert!(line.starts_with(&start));
+    assert!(line.ends_with(&format!("vvv{CUT}\",\"fields_dropped\":36}}\n")));
+    assert_eq!(parsed.keys().len(), 3 + 64 + 1);
 }
 
 #[test]
@@ -1125,8 +1171,9 @@ fn later_fields_survive_hostile_earlier_values() {
     }
 
     // With the largest value cap one value can be longer than a line.
-    // It is left out, alone; what comes after it is written, and the
-    // count says that one field is missing.
+    // It is set aside; what comes after it is written first. Then the
+    // first of the long ones fills what is left, cut, and the count
+    // says that the two others found no room.
     let huge = "\u{1}".repeat(65_536);
     let fields = [
         Field::new("ua", Value::Str(&huge)),
@@ -1136,17 +1183,22 @@ fn later_fields_survive_hostile_earlier_values() {
         Field::new("ip", "203.0.113.9".to_value()),
     ];
     let (line, parsed) = json_line(Some(65_536), "audit", &"login failed", &fields);
-    assert_eq!(
-        line,
+    assert!(line.starts_with(
         "{\"level\":\"info\",\"target\":\"audit\",\"msg\":\"login failed\",\
-         \"user\":\"mallory\",\"ip\":\"203.0.113.9\",\"fields_dropped\":3}\n"
-    );
-    assert_eq!(parsed.get("fields_dropped").and_then(Json::as_u64), Some(3));
+         \"user\":\"mallory\",\"ip\":\"203.0.113.9\",\"ua\":\"\\u0001"
+    ));
+    assert!(line.ends_with(&format!("\\u0001{CUT}\",\"fields_dropped\":2}}\n")));
+    assert_eq!(parsed.get("fields_dropped").and_then(Json::as_u64), Some(2));
+    assert_eq!(parsed.get("user").and_then(Json::as_str), Some("mallory"));
+    assert_eq!(parsed.get("ip").and_then(Json::as_str), Some("203.0.113.9"));
+    assert_eq!(parsed.get("referer"), None);
+    assert_eq!(parsed.get("path"), None);
     let line = text_line(Some(65_536), "audit", &"login failed", &fields);
-    assert_eq!(
-        line,
-        "INFO  audit \"login failed\" user=mallory ip=203.0.113.9 fields_dropped=3\n"
+    assert!(
+        line.starts_with("INFO  audit \"login failed\" user=mallory ip=203.0.113.9 ua=\"\\u{1}")
     );
+    assert!(line.ends_with(&format!("\\u{{1}}{CUT}\" fields_dropped=2\n")));
+    assert!(line.len() <= LINE_MAX);
 }
 
 #[test]
@@ -1392,7 +1444,13 @@ fn a_writer_that_panics_is_caught_and_the_next_record_is_written() {
         logger.log(Level::Info, "t", &"third", &[]);
         logger.flush();
         let text = writer.text();
-        assert_eq!(text.lines().count(), 2, "{text:?}");
+        // Nobody can say how much a writer wrote before it panicked,
+        // so the next record begins with a line break (finding S3 of
+        // the security review). This writer had written nothing: the
+        // price is one empty line.
+        assert!(text.starts_with('\n'), "{text:?}");
+        assert_eq!(text.lines().filter(|line| !line.is_empty()).count(), 2);
+        assert_eq!(text.lines().count(), 3, "{text:?}");
         assert!(text.contains("second") && text.contains("third") && !text.contains("first"));
         assert_eq!(writer.flushes.load(Ordering::Relaxed), 1);
     }
@@ -1426,8 +1484,10 @@ fn a_writer_that_is_interrupted_for_ever_does_not_hold_the_log_call() {
     // G64 (a new item; see docs/review/wave1-fixes-errors-logging.md)
     // Finding B5 of the wave 1 review: std's `write_all` retries an
     // interrupted write without a limit, so this call never came back,
-    // with the lock of the sink held. Now 1 024 tries in a row are a
-    // write error. The work runs on a thread of its own, so that a hang
+    // with the lock of the sink held. Now an interrupted write is tried
+    // again 1 024 times; the 1 025th interrupted write in a row is a
+    // write error (defect D6 of the edge-case audit: the same count as
+    // for the random source). The work runs on a thread of its own, so that a hang
     // fails the test and does not stop the run.
     for json in [false, true] {
         let writer = AlwaysInterrupted::default();
@@ -1448,7 +1508,7 @@ fn a_writer_that_is_interrupted_for_ever_does_not_hold_the_log_call() {
             .recv_timeout(std::time::Duration::from_secs(20))
             .expect("the log call did not come back: it retries for ever");
         worker.join().unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 2 * 1_024);
+        assert_eq!(calls.load(Ordering::SeqCst), 2 * 1_025);
         assert!(
             after.write_errors >= before.write_errors + 2,
             "{before:?} {after:?}"
