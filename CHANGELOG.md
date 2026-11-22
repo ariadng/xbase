@@ -69,7 +69,7 @@ All of them, with the reason for each, are in [`docs/security.md`](docs/security
 
 All of it on Linux x86-64, with rustc 1.97.0 and with rustc 1.85.0.
 
-- **Tests.** At the time of writing `cargo test` runs 1 060 tests (203 unit tests, 585 integration tests in 30 files, 272 documentation examples) and 10 more that are marked slow and run by hand. The count will change with the last fix package of the ID code.
+- **Tests.** At the time of writing `cargo test` runs 1 064 tests (203 unit tests, 583 integration tests in 30 files, 278 documentation examples) and 10 more that are marked slow and run by hand. The count will change with the last fix package of the ID code.
 - **The edge-case catalogue.** Each of the 231 numbered items of the plan has a test that names it, and the check script counts them. 33 more items were added while the library was built (E25 to E31, G56 to G71, U39 to U45, L23 to L25); they are listed in [`docs/plan/deviations.md`](docs/plan/deviations.md).
 - **Every public entry point with hostile input.** `tests/never_panic.rs` has a row for each of the 181 public functions and methods, the 6 macros and the hand-written trait impls, and drives each with random, mutated, empty, oversized and non-UTF-8 input. `tests/api_surface.rs` pins the list, and fails when the sources declare something that is not on it.
 - **No input in errors, no secret in output.** `tests/no_leak.rs` puts marker bytes at every position of the input of every parser and decoder (28 base64 and 78 base32 option sets, the three hex presets, seven UUID and five ULID entry points, the two level parsers) and searches every surface of every error; a `Secret` goes through every field route of both log formats.

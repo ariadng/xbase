@@ -647,7 +647,7 @@ fn hostile_code(rng: &mut Rng) -> &'static str {
     if rng.one_in(20) {
         leak(rng.string(100))
     } else {
-        rng.pick(FIXED)
+        *rng.pick(FIXED)
     }
 }
 
@@ -685,7 +685,7 @@ fn hostile_key(rng: &mut Rng) -> &'static str {
         "k16",
         "k17",
     ];
-    rng.pick(FIXED)
+    *rng.pick(FIXED)
 }
 
 fn any_kind(rng: &mut Rng) -> ErrorKind {
