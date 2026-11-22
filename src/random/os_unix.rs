@@ -1251,6 +1251,9 @@ mod tests {
 
     #[test]
     fn the_interrupt_count_is_for_reads_in_a_row() {
+        // R20 (named here after the edge-case audit: this is the test
+        // that fails when the count is not started again after a good
+        // read) and G80 (defect D6: the same count as for a log line).
         // 1 024 interrupts, one byte, 1 024 interrupts, the rest: fine.
         let mut steps = vec![Step::Interrupted; 1_024];
         steps.push(Step::Bytes(1));

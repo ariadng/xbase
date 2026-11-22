@@ -331,10 +331,9 @@ pub const HEX_NO_PAD: Base32 = Base32 {
 /// decoded bytes, never text, or use [`CROCKFORD_STRICT`]. Hyphens and
 /// check symbols are not read, and `U` is always an error.
 ///
-/// The padding rule of the decoder can be changed with
-/// [`Base32::decode_padding`]. With [`Padding::Required`] this codec
-/// then refuses the unpadded text it writes itself; with
-/// [`Padding::Optional`] it reads both forms.
+/// Crockford's base32 has no padding, and this preset never reads any:
+/// `=` is a bad character wherever it stands, and
+/// [`Base32::decode_padding`] has no effect on this preset.
 ///
 /// # Examples
 ///
@@ -360,10 +359,9 @@ pub const CROCKFORD: Base32 = Base32 {
 /// Crockford's alphabet; no padding. Reads the 32 upper-case symbols
 /// only, so each byte string has exactly one text.
 ///
-/// The padding rule of the decoder can be changed with
-/// [`Base32::decode_padding`]. With [`Padding::Required`] this codec
-/// then refuses the unpadded text it writes itself; with
-/// [`Padding::Optional`] it reads both forms.
+/// Crockford's base32 has no padding, and this preset never reads any:
+/// `=` is a bad character wherever it stands, and
+/// [`Base32::decode_padding`] has no effect on this preset.
 ///
 /// # Examples
 ///
@@ -498,10 +496,13 @@ impl Base32 {
     /// with all of it, never with a part. Two texts then give the same
     /// bytes, so compare decoded bytes, never text.
     ///
-    /// The Crockford presets forbid padding, and there `=` is a bad
-    /// character (`xbase.base32.invalid_char`). After this method was
-    /// called on one of them with another rule, `=` at the end is read
-    /// as padding, as for the other alphabets.
+    /// **On the two Crockford presets this method changes nothing.**
+    /// Crockford's base32 has no padding at all. With that alphabet the
+    /// rule stays [`Padding::Forbidden`] whatever is asked for, and `=`
+    /// stays a bad character (`xbase.base32.invalid_char`). (Until the
+    /// edge-case audit, defect D7, a Crockford codec could be made to
+    /// read `=` padding, and with `Required` it refused its own
+    /// output.)
     ///
     /// **This can make a codec that refuses its own output.** Only the
     /// decoder changes, so the rule and the encoder can disagree:
@@ -509,7 +510,8 @@ impl Base32 {
     /// | Preset | `Required` | `Forbidden` | `Optional` |
     /// |---|---|---|---|
     /// | [`STANDARD`], [`HEX`] (write padding) | the preset itself | **refuses its own output** when the text has padding | reads its own output, and text without padding |
-    /// | [`STANDARD_NO_PAD`], [`HEX_NO_PAD`], [`CROCKFORD`], [`CROCKFORD_STRICT`] (write none) | **refuses its own output** when the text would need padding | the preset itself | reads its own output, and text with padding |
+    /// | [`STANDARD_NO_PAD`], [`HEX_NO_PAD`] (write none) | **refuses its own output** when the text would need padding | the preset itself | reads its own output, and text with padding |
+    /// | [`CROCKFORD`], [`CROCKFORD_STRICT`] (no padding exists) | the preset itself | the preset itself | the preset itself |
     ///
     /// "When the text has padding" is every length of data that is not a
     /// multiple of five. The two combinations in bold are of no use for
@@ -535,14 +537,23 @@ impl Base32 {
     /// let odd = STANDARD.decode_padding(Padding::Forbidden);
     /// let text = odd.encode("f")?;
     /// assert!(odd.decode(&text).unwrap_err().has_code("xbase.base32.invalid_padding"));
+    ///
+    /// // Crockford has no padding; the option does nothing there.
+    /// use xbase::base32::CROCKFORD;
+    /// assert_eq!(CROCKFORD.decode_padding(Padding::Optional), CROCKFORD);
+    /// assert!(CROCKFORD.decode_padding(Padding::Optional).decode("M0======").is_err());
     /// # Ok::<(), xbase::Error>(())
     /// ```
     #[must_use]
     pub const fn decode_padding(self, padding: Padding) -> Base32 {
+        let decode_padding = match self.alphabet {
+            Alphabet::Crockford => Padding::Forbidden,
+            _ => padding,
+        };
         Base32 {
             alphabet: self.alphabet,
             write_padding: self.write_padding,
-            decode_padding: padding,
+            decode_padding,
             ignore_case: self.ignore_case,
             ignore_whitespace: self.ignore_whitespace,
             read_look_alikes: self.read_look_alikes,

@@ -162,9 +162,10 @@ fn impossible_lengths_fail_in_every_padding_mode() {
     for (name, preset, table, _) in presets() {
         for padding in [Padding::Required, Padding::Forbidden, Padding::Optional] {
             let codec = preset.decode_padding(padding);
-            // With the Crockford alphabet and padding forbidden, `=` is
-            // not padding but a bad character.
-            let reads_padding = !(name.starts_with("CROCKFORD") && padding == Padding::Forbidden);
+            // With the Crockford alphabet `=` is never padding but a
+            // bad character, whatever rule was asked for (C16, defect
+            // D7 of the edge-case audit).
+            let reads_padding = !name.starts_with("CROCKFORD");
             for len in [1usize, 3, 6, 9, 11, 14, 17, 25] {
                 let zero = char::from(table[0]);
                 let text: String = std::iter::repeat_n(zero, len).collect();
@@ -546,24 +547,51 @@ fn crockford_reads_as_people_write() {
 }
 
 #[test]
-fn crockford_with_a_padding_rule_set_by_name() {
-    // C8: not in the catalogue. `=` is a bad character only while
-    // padding is forbidden; a caller who asks for padding by name gets
-    // the padding rules of the other alphabets.
-    let optional = CROCKFORD.decode_padding(Padding::Optional);
-    assert_eq!(optional.decode("CR").unwrap(), b"f");
-    assert_eq!(optional.decode("CR======").unwrap(), b"f");
-    expect_code(optional.decode("CR=="), INVALID_PADDING);
-    expect_bad_char(optional.decode("C=======R="), 1);
-    let required = CROCKFORD_STRICT.decode_padding(Padding::Required);
-    assert_eq!(required.decode("CR======").unwrap(), b"f");
-    expect_code(required.decode("CR"), INVALID_PADDING);
-    // Encoding never pads with this alphabet.
-    assert_eq!(required.encode("f").unwrap(), "CR");
-    // Back to forbidden: `=` is a bad character again.
-    let back = optional.decode_padding(Padding::Forbidden);
-    assert_eq!(back, CROCKFORD);
-    expect_bad_char(back.decode("CR======"), 2);
+fn crockford_has_no_padding_whatever_rule_is_asked_for() {
+    // C8, C16 (a new item; see docs/plan/catalogue-additions.md).
+    // Defect D7 of the edge-case audit: Crockford's base32 has no
+    // padding, but `decode_padding(Optional)` made the decoder read
+    // `M0======`, and `decode_padding(Required)` made it refuse its own
+    // output. The option now has no effect on the two Crockford presets.
+    for preset in [CROCKFORD, CROCKFORD_STRICT] {
+        for padding in [Padding::Required, Padding::Optional, Padding::Forbidden] {
+            let codec = preset.decode_padding(padding);
+            // The same codec as before, as a value and in what it does.
+            assert_eq!(codec, preset, "{padding:?}");
+            assert_eq!(codec.decode("CR").unwrap(), b"f");
+            assert_eq!(codec.decode("M0").unwrap(), [160]);
+            assert_eq!(codec.decode("CSQPYRK1E8").unwrap(), b"foobar");
+            // `=` is a bad character wherever it stands.
+            expect_bad_char(codec.decode("M0======"), 2);
+            expect_bad_char(codec.decode("CR======"), 2);
+            expect_bad_char(codec.decode("CR=="), 2);
+            expect_bad_char(codec.decode("CR="), 2);
+            expect_bad_char(codec.decode("C=======R="), 1);
+            expect_bad_char(codec.decode("="), 0);
+            expect_bad_char(codec.decode("========"), 0);
+            // Encoding never pads with this alphabet, and the codec
+            // reads what it writes, for every length.
+            assert_eq!(codec.encode("f").unwrap(), "CR");
+            for len in 0..=20usize {
+                let data = vec![0xA7u8; len];
+                let text = codec.encode(&data).unwrap();
+                assert!(!text.contains('='));
+                assert_eq!(codec.decode(&text).unwrap(), data, "{padding:?} {len}");
+            }
+        }
+    }
+    // The other options still work on a Crockford preset, and the
+    // padding rule stays as it is through them.
+    let any_case = CROCKFORD_STRICT
+        .decode_padding(Padding::Optional)
+        .ignore_case(true)
+        .ignore_whitespace(true);
+    assert_eq!(any_case.decode("c r\n").unwrap(), b"f");
+    expect_bad_char(any_case.decode("cr======"), 2);
+    // The other alphabets are not touched by this.
+    let optional = STANDARD_NO_PAD.decode_padding(Padding::Optional);
+    assert_eq!(optional.decode("MY======").unwrap(), b"f");
+    assert_ne!(optional, STANDARD_NO_PAD);
 }
 
 #[test]
@@ -802,10 +830,13 @@ fn every_byte_at_every_block_position() {
                         // read and forbidden, it is bad padding; in the
                         // Crockford preset it is a bad character.
                         if byte == b'=' && position == 7 {
-                            if pads {
-                                assert_eq!(result.unwrap(), [0u8; 4], "{what}");
-                            } else if name == "crockford" {
+                            if name == "crockford" {
+                                // Also for the codec that was asked to
+                                // require padding: the option does
+                                // nothing with this alphabet.
                                 expect_bad_char(result, 7);
+                            } else if pads {
+                                assert_eq!(result.unwrap(), [0u8; 4], "{what}");
                             } else {
                                 expect_code(result, INVALID_PADDING);
                             }
@@ -1360,7 +1391,12 @@ fn a_padding_rule_set_against_the_encoder() {
                 assert_eq!(text, preset.encode(&data).unwrap());
                 let text_has_padding = pads && len % 5 != 0;
                 let text_would_need_padding = len % 5 != 0;
+                // Crockford has no padding: the rule cannot be changed
+                // there, so those presets always read what they write
+                // (defect D7 of the edge-case audit).
+                let crockford = name.starts_with("CROCKFORD");
                 let reads_own_output = match padding {
+                    _ if crockford => true,
                     Padding::Optional => true,
                     Padding::Required => pads || !text_would_need_padding,
                     Padding::Forbidden => !text_has_padding,
@@ -1383,12 +1419,15 @@ fn a_padding_rule_set_against_the_encoder() {
     expect_code(odd.decode(odd.encode("f").unwrap()), INVALID_PADDING);
     let odd = STANDARD.decode_padding(Padding::Forbidden);
     expect_code(odd.decode(odd.encode("f").unwrap()), INVALID_PADDING);
-    let odd = CROCKFORD.decode_padding(Padding::Required);
-    assert_eq!(odd.encode("f").unwrap(), "CR");
-    expect_code(odd.decode("CR"), INVALID_PADDING);
-    assert_eq!(odd.decode("CR======").unwrap(), b"f");
     // `Optional` is the way to read both forms.
-    let both = CROCKFORD.decode_padding(Padding::Optional);
-    assert_eq!(both.decode("CR").unwrap(), b"f");
-    assert_eq!(both.decode("CR======").unwrap(), b"f");
+    let both = STANDARD_NO_PAD.decode_padding(Padding::Optional);
+    assert_eq!(both.decode("MY").unwrap(), b"f");
+    assert_eq!(both.decode("MY======").unwrap(), b"f");
+    // The review named Crockford with `Required` as a third case. That
+    // combination no longer exists: the rule cannot be changed there.
+    let same = CROCKFORD.decode_padding(Padding::Required);
+    assert_eq!(same, CROCKFORD);
+    assert_eq!(same.encode("f").unwrap(), "CR");
+    assert_eq!(same.decode("CR").unwrap(), b"f");
+    expect_bad_char(same.decode("CR======"), 2);
 }

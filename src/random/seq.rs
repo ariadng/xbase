@@ -20,6 +20,11 @@ use crate::util::{internal, u64_from_usize};
 /// is; the random source is still checked, so `Ok` means the same for
 /// every length.
 ///
+/// The work is one random number and one swap for each item. A slice of
+/// items that take no memory (`[(); N]`) is returned at once, after the
+/// check of the random source: such items cannot be told apart, and
+/// their number is not bounded by any memory the caller holds.
+///
 /// # Errors
 ///
 /// The errors of [`fill`](crate::random::fill). If the random source
@@ -76,7 +81,11 @@ pub fn choose<T>(items: &[T]) -> Result<Option<&T>> {
 /// The only change ever made to the slice is a swap of two items, so at
 /// every point, and after every error, it holds the same items.
 pub(crate) fn shuffle_from<S: ByteSource, T>(draw: &mut Draw<S>, items: &mut [T]) -> Result<()> {
-    if items.len() < 2 {
+    // Items that take no memory cannot be told apart, so every order of
+    // them is the same slice. Without this, the loop below would run
+    // once per item of a slice that can be `usize::MAX` items long and
+    // costs its owner nothing (defect D1 of the edge-case audit).
+    if items.len() < 2 || core::mem::size_of::<T>() == 0 {
         return draw.check_source();
     }
     // Items at `unplaced` and above have their final place.
@@ -143,6 +152,26 @@ mod tests {
         assert!(shuffle_from(&mut draw, &mut empty).is_err());
         assert!(shuffle_from(&mut draw, &mut one).is_err());
         assert_eq!(one, [7]);
+    }
+
+    #[test]
+    fn items_without_size_are_returned_at_once() {
+        // R28. Defect D1 of the edge-case audit: one draw per item, for
+        // a slice that may hold `usize::MAX` items and no memory.
+        let mut draw = draw_of([]);
+        let mut units = [(); 1_000];
+        shuffle_from(&mut draw, &mut units).unwrap();
+        assert_eq!(draw.source().fills, 0);
+        struct Nothing;
+        let mut many: Vec<Nothing> = (0..5).map(|_| Nothing).collect();
+        shuffle_from(&mut draw, &mut many).unwrap();
+        assert_eq!(draw.source().fills, 0);
+        // The source is still asked.
+        let mut draw = Draw::new(Values::always(0).failing_from(0));
+        assert!(shuffle_from(&mut draw, &mut units).is_err());
+        // `choose` needs one number, whatever the item is.
+        let mut draw = draw_of([999]);
+        assert!(choose_from(&mut draw, &units).unwrap().is_some());
     }
 
     #[test]

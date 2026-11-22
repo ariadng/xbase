@@ -61,11 +61,13 @@ pub(crate) const LOG_REDACT_KEY_BYTES: usize = 1_024;
 /// Lines a `MemorySink` keeps. The oldest are dropped first.
 pub(crate) const MEMORY_SINK_MAX_LINES: usize = 10_000;
 
-/// Interrupted writes of one log line retried in a row. The same number
-/// as for the random device.
+/// Interrupted writes of one log line that are tried again, in a row.
+/// The same number as for the random device, with the same meaning.
 pub(crate) const LOG_MAX_WRITE_INTERRUPTS: usize = RANDOM_MAX_INTERRUPTS;
 
-/// Interrupted reads of the random device retried in a row.
+/// Interrupted reads of the random device that are tried again, in a
+/// row: 1 024 retries. The 1 025th interrupted call in a row is the
+/// error. A call that makes progress starts the count again.
 pub(crate) const RANDOM_MAX_INTERRUPTS: usize = 1_024;
 
 /// Refills of the draw buffer in one rejection-sampling call.

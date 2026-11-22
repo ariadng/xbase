@@ -492,7 +492,12 @@ fn a_key_that_prints_as_a_hidden_word_is_hidden() {
         defaults_off: true,
         words: &["Card Number"],
     };
-    for key in ["card\tnumber", "card/number", "CARD\u{200b}NUMBER", "cardNumber"] {
+    for key in [
+        "card\tnumber",
+        "card/number",
+        "CARD\u{200b}NUMBER",
+        "cardNumber",
+    ] {
         assert!(is_hidden(setup, key), "{key:?}");
     }
     assert!(!is_hidden(setup, "card"));
