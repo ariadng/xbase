@@ -252,7 +252,7 @@ Inside the crate: `pub(crate) fn uuid::program_id() -> u32`; private `UlidGenera
 
 1. **The first ULID of a child can be below the IDs made before the `fork`** (112 of 300 rounds in the real run). That is the ruling as written, and the docs say it in bold. If the orchestrator prefers the order kept along a line of forks, the v7 rule works for ULID too: the copied time plus 1 ms (or the clock, when later) and fresh random bits. It is a change of one line in `step` and of the expected values in three tests. It was not done because the ULID spec has no rule that lets the time run ahead of the clock, and because the ruling is explicit.
 2. **C5, `random::bytes`:** the same sentence should be softened there; `src/random/mod.rs` is not in this package's file list.
-3. **Q2 (one unexplained `check.sh: FAILED` in the review):** not seen here. `tools/check.sh` was run in full with its output kept and passed; `cargo test` was run 20 times in a row and passed 20 times.
+3. **Q2 (one unexplained `check.sh: FAILED` in the review):** not seen here. `tools/check.sh` was run in full with its output kept and passed; `cargo test` was run 20 times (12 in one loop, which the machine stopped at its time limit, and 8 in a second) and passed 20 times, 1 036 tests each.
 4. **`std::process::id()` on wasm** panics by my memory of the std sources; the sources are not installed on this machine, so this was not read here. The `cfg` makes the question moot: the call is not compiled for that target. The three other targets type-check and pass clippy with the gate.
 5. **The program-ID check has the two blind spots** named under C1. Both need the same number twice, so neither is reached by a plain `fork`.
 6. **Nothing was run on any platform but Linux x86-64.**
