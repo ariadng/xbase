@@ -715,8 +715,13 @@ fn text_outside_the_basic_plane_is_passed_through() {
         line,
         "INFO  t \"done \u{1f600}\" mood=\"\u{1f600}\u{1f512}\"\n"
     );
-    let line = text(&"é中", &[Field::new("k", "\u{10000}\u{10ffff}".to_value())]);
-    assert_eq!(line, "INFO  t \"é中\" k=\"\u{10000}\u{10ffff}\"\n");
+    // U+10FFFD is the last character that is not a non-character.
+    let line = text(&"é中", &[Field::new("k", "\u{10000}\u{10fffd}".to_value())]);
+    assert_eq!(line, "INFO  t \"é中\" k=\"\u{10000}\u{10fffd}\"\n");
+    // The non-characters after it are escaped (defect D4 of the
+    // edge-case audit).
+    let line = text(&"m", &[Field::new("k", "\u{10fffe}\u{10ffff}".to_value())]);
+    assert_eq!(line, "INFO  t \"m\" k=\"\\u{10fffe}\\u{10ffff}\"\n");
 }
 
 // ---------------------------------------------------------------------

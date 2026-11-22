@@ -32,41 +32,70 @@ use common::text_line::{Token, is_bare_char, is_key_char, parse_text_line};
 use xbase::log::{Field, JsonSink, Level, Logger, TextSink, ToValue, Value, debug, display};
 use xbase::{Error, ErrorKind};
 
-/// The escape set, range by range: proposal 5.7 and the characters the
-/// orchestrator added (see the top of `src/util/escape.rs`).
+/// The escape set, range by range, as the top of `src/util/escape.rs`
+/// describes it (Unicode 16.0): proposal 5.7, the characters added
+/// after the wave 1 review, and the ones added for defect D4 of the
+/// edge-case audit (G77). The last two code points of each plane are
+/// handled in `in_escape_set`.
 const ESCAPE_SET: &[(u32, u32)] = &[
     (0x0000, 0x001F),
-    (0x007F, 0x009F),
+    (0x007F, 0x00A0),
     (0x00AD, 0x00AD),
     (0x034F, 0x034F),
+    (0x0600, 0x0605),
     (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
     (0x115F, 0x1160),
+    (0x1680, 0x1680),
     (0x17B4, 0x17B5),
     (0x180B, 0x180F),
-    (0x200B, 0x200F),
-    (0x2028, 0x202E),
-    (0x2060, 0x2064),
-    (0x2066, 0x206F),
+    (0x2000, 0x200F),
+    (0x2028, 0x202F),
+    (0x205F, 0x206F),
+    (0x2800, 0x2800),
+    (0x3000, 0x3000),
     (0x3164, 0x3164),
+    (0xFDD0, 0xFDEF),
+    (0xFE00, 0xFE0F),
     (0xFEFF, 0xFEFF),
     (0xFFA0, 0xFFA0),
-    (0xFFF9, 0xFFFB),
-    (0xE0000, 0xE007F),
+    (0xFFF0, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+];
+
+/// The characters that defect D4 of the edge-case audit found written
+/// raw, and the rest of their groups: each must now be escaped.
+const ADDED_FOR_D4: &[u32] = &[
+    0x0600, 0x0605, 0x06DD, 0x070F, 0x0890, 0x0891, 0x08E2, 0x110BD, 0x110CD, 0x13430, 0x1343F,
+    0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A, // format characters
+    0xFE00, 0xFE0F, 0xE0100, 0xE01EF, // variation selectors
+    0x00A0, 0x1680, 0x2000, 0x200A, 0x202F, 0x205F, 0x3000, // spaces that are not U+0020
+    0xFDD0, 0xFDEF, 0xFFFE, 0xFFFF, 0x1FFFE, 0x1FFFF, 0x10FFFE, 0x10FFFF, // non-characters
+    0x2065, 0x2800, 0xFFF0, 0xFFF8, 0xE0080, 0xE0FFF, // blank or left out by a renderer
 ];
 
 /// Characters that are written as they are, on purpose.
 const NOT_ESCAPED: &[u32] = &[
-    0x00A0, 0x2000, 0x200A, 0x202F, 0x205F, 0x2065, 0x3000, // spaces and a gap in the set
-    0xFE00, 0xFE0F, 0xE0100, 0xE01EF, // variation selectors: emoji need them
-    0x0600, 0x06DD, 0x070F, 0x2800, 0xFFFC, 0x1D173, 0x110BD, // other format characters
-    0xE000, 0xF8FF, 0xFFFE, 0xFFFF, 0x10FFFF, // private use and non-characters
-    0x1F600, 0x10000,
+    0x0020, // the plain space
+    0xFFFC, 0xFFFD, // the object and the replacement character: both are seen
+    0xE000, 0xF8FF, 0xF0000, 0x10FFFD, // private use
+    0x0300, 0x0301, // combining marks
+    0x2801, 0x1F600, 0x10000,
 ];
 
 fn in_escape_set(code: u32) -> bool {
-    ESCAPE_SET
-        .iter()
-        .any(|&(low, high)| (low..=high).contains(&code))
+    code & 0xFFFE == 0xFFFE
+        || ESCAPE_SET
+            .iter()
+            .any(|&(low, high)| (low..=high).contains(&code))
 }
 
 /// The characters of the sweep.
@@ -76,6 +105,11 @@ fn sweep() -> Vec<char> {
         codes.extend(low.saturating_sub(1)..=high + 1);
     }
     codes.extend(NOT_ESCAPED);
+    codes.extend(ADDED_FOR_D4);
+    // The last two code points of every plane, and the one before them.
+    for plane in 0..=0x10u32 {
+        codes.extend(plane * 0x1_0000 + 0xFFFD..=plane * 0x1_0000 + 0xFFFF);
+    }
     // ASCII in full: quotes, the backslash, `=`, the space, brackets.
     codes.extend(0x20..0x7F);
     codes.extend((0..=0x10_FFFFu32).filter(|code| code % 1_000 == 7));
@@ -346,12 +380,25 @@ fn the_sweep_holds_what_it_says() {
         }
     }
     // About one in a thousand of the rest: 1 112 scalar values end in
-    // 007, and the set with its neighbours adds some hundreds.
+    // 007. The set with its neighbours adds about 4 500, most of them
+    // the 4 096 code points from U+E0000.
     assert!(
-        chars.len() > 1_400 && chars.len() < 3_000,
+        chars.len() > 5_500 && chars.len() < 6_000,
         "{}",
         chars.len()
     );
+    // G77 (a new item; see docs/plan/catalogue-additions.md): every
+    // character that defect D4 named is in the set and in the sweep, so
+    // the three tests above put each of them through the message, the
+    // target, a key and every kind of value of both sinks, and through
+    // every text of an error.
+    for &code in ADDED_FOR_D4 {
+        assert!(in_escape_set(code), "U+{code:04X}");
+        assert!(
+            chars.contains(&char::from_u32(code).unwrap()),
+            "U+{code:04X}"
+        );
+    }
     // The copy of the set in `tests/common` agrees with the one here for
     // every scalar value.
     for code in 0..=0x10_FFFFu32 {

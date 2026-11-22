@@ -39,9 +39,12 @@
 //! `std.io`, the kind of the `io::Error`, the same text as message, and
 //! the inner error **itself** as its cause, not the `io::Error`. So the
 //! cap of 1 024 causes and the drop without recursion hold for a chain
-//! that passes through `io::Error` any number of times, and the report
-//! shows the inner error with its code and attributes. `find_source`
-//! finds the inner [`Error`]; it no longer finds an `io::Error` there.
+//! that passes through `io::Error` any number of times. The report and
+//! the log lines print as before: the text once, then what is below
+//! the inner error. What changed for code that walks the chain:
+//! [`Error::find_source`] and [`Error::chain`] now reach the inner
+//! [`Error`], with its code and attributes, and no longer find an
+//! `io::Error` in that place.
 //!
 //! A `Display` of a payload that **panics** is not caught: the panic
 //! passes through the conversion. See "Foreign code inside an error" in
@@ -97,9 +100,12 @@ impl From<std::io::Error> for Error {
         // recursion (finding S1 of the security review).
         let message = foreign_text(&error);
         match error.downcast::<Error>() {
-            Ok(inner) => Error::new(kind, codes::STD_IO, message).with_source(inner),
+            // The message is the text of the inner error, so reports
+            // and log lines print that text once, as for every
+            // converted std error.
+            Ok(inner) => Error::new(kind, codes::STD_IO, message).with_error_as_message(inner),
             // Cannot happen: the payload was just seen to be an `Error`.
-            Err(error) => Error::new(kind, codes::STD_IO, message).with_plain_source(error),
+            Err(error) => Error::new(kind, codes::STD_IO, message).with_source_as_message(error),
         }
     }
 }

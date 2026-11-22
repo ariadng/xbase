@@ -1436,15 +1436,20 @@ fn a_converted_std_error_prints_its_text_once() {
     let error = Error::from(fmt::Error);
     assert_eq!(format!("{error:?}").lines().count(), 1);
 
-    // An `io::Error` made from an error of xbase is another matter
-    // (finding S1 of the security review, item E36): the inner error is
-    // taken out and is the direct cause, so it is printed, with its own
-    // code, and what is below it after that.
+    // What is below the std error is still printed: an `io::Error` made
+    // from an error hands on the cause of that error. (Since finding S1
+    // of the security review the inner error is in the chain itself,
+    // item E36; what is printed did not change.)
     let inner = plain("inner").with_source(io::Error::other("the root"));
     let error = Error::from(io::Error::other(inner));
     assert_eq!(
         format!("{error:?}"),
-        "inner [std.io, io]\ncaused by: inner [test.plain, other]\ncaused by: the root"
+        "inner [std.io, io]\ncaused by: the root"
+    );
+    assert_eq!(error.chain().count(), 3);
+    assert_eq!(
+        error.find_source::<Error>().map(Error::code),
+        Some("test.plain")
     );
 
     // Deeper in a chain the same holds.
@@ -1498,13 +1503,14 @@ fn on_a_small_stack(work: impl FnOnce() + Send + 'static) {
 
 /// Checks a chain built by a million wraps: it prints, it was cut to
 /// the cap, and every method that walks it returns.
-fn check_a_long_chain(error: Error, wraps: u32, per_wrap: u32) {
+fn check_a_long_chain(error: Error, wraps: u32, per_wrap: u32, lines: usize) {
     assert_eq!(error.chain().count(), 33);
     assert!(error.find_source::<Error>().is_some());
     let _ = error.root_cause().to_string();
     let copy = error.clone();
     let report = format!("{copy:?}");
-    assert_eq!(report.lines().count(), 33);
+    assert_eq!(report.lines().count(), lines);
+    assert_eq!(error.report().to_string(), report);
     let mut kept = 0u32;
     let mut cause = StdError::source(&error);
     while let Some(current) = cause {
@@ -1535,7 +1541,7 @@ fn a_chain_of_a_million_through_a_box() {
         for _ in 0..1_000_000u32 {
             error = plain("retry").with_source(Box::new(error));
         }
-        check_a_long_chain(error, 1_000_000, 1);
+        check_a_long_chain(error, 1_000_000, 1, 33);
     });
 }
 
@@ -1547,7 +1553,7 @@ fn a_chain_of_a_million_through_an_arc() {
         for _ in 0..1_000_000u32 {
             error = plain("retry").with_source(std::sync::Arc::new(error));
         }
-        check_a_long_chain(error, 1_000_000, 1);
+        check_a_long_chain(error, 1_000_000, 1, 33);
     });
     // The same with the `Arc` of any error, which is what xbase itself
     // stores.
@@ -1557,7 +1563,7 @@ fn a_chain_of_a_million_through_an_arc() {
             let shared: std::sync::Arc<dyn StdError + Send + Sync> = std::sync::Arc::new(error);
             error = plain("retry").with_source(shared);
         }
-        check_a_long_chain(error, 1_000_000, 1);
+        check_a_long_chain(error, 1_000_000, 1, 33);
     });
 }
 
@@ -1572,7 +1578,9 @@ fn a_chain_of_a_million_through_io_errors() {
         }
         assert_eq!(error.code(), "std.io");
         assert_eq!(error.to_string(), "the first failure");
-        check_a_long_chain(error, 1_000_000, 1);
+        // Every level repeats the text of the one below it, so the
+        // report is one line.
+        check_a_long_chain(error, 1_000_000, 1, 1);
     });
     // And an `io::Error` that carries an error, set as a cause by hand:
     // it is converted, so each wrap adds two causes.
@@ -1581,7 +1589,9 @@ fn a_chain_of_a_million_through_io_errors() {
         for _ in 0..1_000_000u32 {
             error = plain("retry").with_source(io::Error::other(error));
         }
-        check_a_long_chain(error, 1_000_000, 2);
+        // Of each pair of causes, the converted one is printed and the
+        // one inside it, which has the same text, is not.
+        check_a_long_chain(error, 1_000_000, 2, 17);
     });
 }
 
@@ -1616,17 +1626,21 @@ fn an_error_taken_out_of_a_wrapper_is_the_direct_cause() {
 
     // `?` on an `io::Error` that carries an error of xbase: code and
     // kind of the `io::Error`, the text as message, the inner error as
-    // the direct cause. The report shows the inner error with its code.
+    // the direct cause.
     let converted = Error::from(io::Error::new(io::ErrorKind::TimedOut, inner()));
     assert_eq!(converted.code(), "std.io");
     assert_eq!(converted.kind(), ErrorKind::Timeout);
     assert_eq!(converted.message(), "reading: the inner error");
     is_inner(&converted);
     assert!(converted.find_source::<io::Error>().is_none());
+    // The text is printed once, as for every converted std error.
     assert_eq!(
         format!("{converted:?}"),
-        "reading: the inner error [std.io, timeout]\n\
-         caused by: reading: the inner error [test.inner, invalid_input] position=7"
+        "reading: the inner error [std.io, timeout]"
+    );
+    assert_eq!(
+        converted.find_source::<Error>().and_then(Error::position),
+        Some(7)
     );
 
     // An `io::Error` without such a payload is kept as it was.

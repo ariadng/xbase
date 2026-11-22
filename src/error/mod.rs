@@ -599,6 +599,15 @@ impl Error {
         error
     }
 
+    /// As [`with_source_as_message`](Error::with_source_as_message),
+    /// for a cause that is an [`Error`]: it is counted and, when it is
+    /// too deep, cut, like every cause of that kind.
+    pub(crate) fn with_error_as_message(self, source: Error) -> Error {
+        let mut error = self.with_cause(Arc::new(source));
+        error.0.source_is_message = true;
+        error
+    }
+
     /// True when the message of this error is the text of its cause, so
     /// that whoever prints both leaves the cause out.
     pub(crate) fn message_repeats_cause(&self) -> bool {
