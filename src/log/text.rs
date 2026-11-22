@@ -5,7 +5,6 @@
 //! The sink that writes text lines to any writer.
 
 use std::io::Write;
-use std::sync::Mutex;
 use std::time::SystemTime;
 
 use super::line::{LineFormat, LineOptions, SharedWriter, flush_writer, write_record};
@@ -240,7 +239,7 @@ impl TextSink {
     /// ```
     pub fn new(writer: impl Write + Send + 'static) -> Self {
         TextSink {
-            writer: Mutex::new(Box::new(writer)),
+            writer: SharedWriter::new(Box::new(writer)),
             options: LineOptions::new(),
         }
     }

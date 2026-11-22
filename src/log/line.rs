@@ -86,6 +86,7 @@ use crate::error::{Error, ErrorKind, Result, codes};
 use crate::limits::{
     LOG_DEFAULT_VALUE_BYTES, LOG_MAX_FIELDS, LOG_MAX_KEY_BYTES, LOG_MAX_LINE_BYTES,
     LOG_MAX_MESSAGE_BYTES, LOG_MAX_VALUE_BYTES, LOG_MAX_WRITE_INTERRUPTS, MAX_CAUSE_CHAIN,
+    MAX_CODE_BYTES,
 };
 use crate::util::alphabet::HEX_LOWER;
 use crate::util::civil::rfc3339_millis;
@@ -114,6 +115,29 @@ const TARGET_MAX_BYTES: usize = LOG_DEFAULT_VALUE_BYTES;
 /// Bytes kept free at the end of a line for `fields_dropped` with the
 /// largest count, the closing brace and the line break.
 const TAIL_RESERVE: usize = 64;
+
+/// The most bytes a text value takes on top of its capped content: two
+/// quotes and one mark.
+const TEXT_OVERHEAD: usize = 2usize.saturating_add(max_len(CUT_MARK, FORMAT_ERROR_MARK));
+
+/// The most bytes an error takes in a JSON line on top of the capped
+/// texts: `{"message":"` and its closing quote, `,"code":"…"` with the
+/// longest code, `,"kind":"…"` with the longest kind (32 bytes are
+/// plenty), `,"causes":[` and `]}`, and for each of the 33 texts two
+/// quotes, a comma and one mark.
+const ERROR_JSON_OVERHEAD: usize = 13usize
+    .saturating_add(10usize.saturating_add(MAX_CODE_BYTES))
+    .saturating_add(10usize.saturating_add(32))
+    .saturating_add(13)
+    .saturating_add(
+        (MAX_CAUSE_CHAIN.saturating_add(1))
+            .saturating_mul(3usize.saturating_add(max_len(CUT_MARK, FORMAT_ERROR_MARK))),
+    );
+
+/// The length of the longer of two texts.
+const fn max_len(a: &str, b: &str) -> usize {
+    if a.len() > b.len() { a.len() } else { b.len() }
+}
 
 /// The length a line may have after its last field.
 const FIELD_LIMIT: usize = LOG_MAX_LINE_BYTES.saturating_sub(TAIL_RESERVE);
@@ -195,10 +219,10 @@ impl LineOptions {
         self.max_value_bytes = max.min(LOG_MAX_VALUE_BYTES);
     }
 
-    /// Adds words to the redaction list, in lower case.
+    /// Adds words to the redaction list, folded as keys are.
     pub(crate) fn add_redacted_words(&mut self, words: &[&str]) {
         for word in words {
-            self.redact.extra_words.push(word.to_lowercase());
+            self.redact.add_word(word);
         }
     }
 }
@@ -714,12 +738,30 @@ fn write_field(
         LineFormat::Text => "=",
         LineFormat::Json => "\":",
     })?;
-    // The whole key decides, not only the part that is shown.
+    // Up to 1 024 bytes of the key decide, not only the part that is
+    // shown; see `redact`.
     let hidden = matches!(field.value(), Value::Redacted) || options.redact.hides(field.key());
     if hidden {
         write_token(out, format, REDACTED)
     } else {
-        write_value(out, format, options.max_value_bytes, field.value())
+        // A value is cut to its cap, and also to the room the line still
+        // has for it, so that a long value is shown cut and not left out
+        // with its key (defect D2 of the edge-case audit).
+        let room = FIELD_LIMIT
+            .saturating_sub(out.len())
+            .saturating_sub(value_overhead(format, field.value()));
+        let cap = options.max_value_bytes.min(room);
+        write_value(out, format, cap, field.value())
+    }
+}
+
+/// The most bytes that the value of a field can take in a line on top
+/// of its capped text: quotes, the punctuation of an error object, and
+/// the marks.
+fn value_overhead(format: LineFormat, value: &Value<'_>) -> usize {
+    match (format, value) {
+        (LineFormat::Json, Value::Error(_)) => ERROR_JSON_OVERHEAD,
+        _ => TEXT_OVERHEAD,
     }
 }
 
@@ -865,41 +907,113 @@ pub(crate) fn build_line(
     }
 }
 
-/// The writer of a sink: any `Write`, behind a lock.
-pub(crate) type SharedWriter = Mutex<Box<dyn Write + Send>>;
+/// The writer of a sink, and what is known about where its output
+/// stands.
+struct Output {
+    writer: Box<dyn Write + Send>,
+    /// The last write may have ended inside a line: the writer took a
+    /// part of a line and then failed, or it panicked while it held a
+    /// line. The next write then begins with a line break, so that the
+    /// next record starts at the start of a line.
+    in_line: bool,
+}
+
+/// The writer of a sink: any `Write`, behind a lock, with the note of
+/// whether its output stands inside a line.
+pub(crate) struct SharedWriter(Mutex<Output>);
+
+impl SharedWriter {
+    /// Wraps a writer whose output stands at the start of a line.
+    pub(crate) fn new(writer: Box<dyn Write + Send>) -> SharedWriter {
+        SharedWriter(Mutex::new(Output {
+            writer,
+            in_line: false,
+        }))
+    }
+}
+
+/// How a bounded write ended when it did not hand over everything.
+#[derive(Debug)]
+struct WriteFailure {
+    /// The writer took at least one byte before it failed.
+    wrote_some: bool,
+    error: std::io::Error,
+}
 
 /// Hands all of `bytes` to the writer, as `Write::write_all` does, with
 /// one difference: `write_all` retries a write that was interrupted
 /// without any limit, so a writer that always answers `Interrupted`
-/// would hold the log call, and the lock of the sink, for ever. Here
-/// 1 024 interrupted writes in a row are an error.
-fn write_all_bounded(writer: &mut dyn Write, bytes: &[u8]) -> std::io::Result<()> {
+/// would hold the log call, and the lock of the sink, for ever. Here an
+/// interrupted write is tried again 1 024 times in a row at most; the
+/// 1 025th interrupted write in a row is the error. This is the count of
+/// the random source too (`RANDOM_MAX_INTERRUPTS`): one number, one
+/// meaning.
+fn write_all_bounded(
+    writer: &mut dyn Write,
+    bytes: &[u8],
+) -> core::result::Result<(), WriteFailure> {
     let mut rest = bytes;
     let mut interrupts = 0usize;
+    let failure = |rest: &[u8], error| WriteFailure {
+        wrote_some: rest.len() < bytes.len(),
+        error,
+    };
     while !rest.is_empty() {
         match writer.write(rest) {
-            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(0) => return Err(failure(rest, std::io::ErrorKind::WriteZero.into())),
             Ok(count) => {
                 // A writer that claims more than it was given is done.
                 rest = rest.get(count..).unwrap_or(&[]);
                 interrupts = 0;
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                interrupts = interrupts.saturating_add(1);
                 if interrupts >= LOG_MAX_WRITE_INTERRUPTS {
-                    return Err(error);
+                    return Err(failure(rest, error));
                 }
+                interrupts = interrupts.saturating_add(1);
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(failure(rest, error)),
         }
     }
     Ok(())
 }
 
+/// Hands one whole line to the output, and keeps the rule "one record
+/// never shares a line with another" also when the writer fails part of
+/// the way (finding S3 of the security review).
+///
+/// When the write before this one may have ended inside a line, a line
+/// break goes out first. The half line then stands alone, as one broken
+/// line, and this record starts at the start of a line. If even the
+/// line break is not taken, nothing of this record is written.
+///
+/// While the writer has the line, the note says "inside a line". It is
+/// set back only when the writer has returned: with the whole line
+/// taken, or with nothing of it taken. A writer that panics leaves the
+/// note set, because nobody can say how much it wrote. The cost of that
+/// care is at most one empty line.
+fn write_line_to(output: &mut Output, line: &[u8]) -> std::io::Result<()> {
+    if output.in_line {
+        write_all_bounded(&mut *output.writer, b"\n").map_err(|failure| failure.error)?;
+    }
+    output.in_line = true;
+    match write_all_bounded(&mut *output.writer, line) {
+        Ok(()) => {
+            output.in_line = false;
+            Ok(())
+        }
+        Err(failure) => {
+            output.in_line = failure.wrote_some;
+            Err(failure.error)
+        }
+    }
+}
+
 /// Builds the line of a record and hands it to the writer in one go,
 /// with the lock held, so lines of different threads do not mix. A lock
 /// that was poisoned by a writer that panicked is taken all the same:
-/// the worst a writer holds is half a line.
+/// the worst a writer holds is half a line, and [`write_line_to`] ends
+/// that half line before the next record.
 pub(crate) fn write_record(
     writer: &SharedWriter,
     format: LineFormat,
@@ -907,14 +1021,14 @@ pub(crate) fn write_record(
     record: &Record<'_>,
 ) -> Result<()> {
     let line = build_line(format, options, record)?;
-    let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
-    write_all_bounded(&mut **writer, line.as_bytes()).map_err(Error::from)
+    let mut output = writer.0.lock().unwrap_or_else(PoisonError::into_inner);
+    write_line_to(&mut output, line.as_bytes()).map_err(Error::from)
 }
 
 /// Passes a flush on to the writer.
 pub(crate) fn flush_writer(writer: &SharedWriter) -> Result<()> {
-    let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
-    writer.flush().map_err(Error::from)
+    let mut output = writer.0.lock().unwrap_or_else(PoisonError::into_inner);
+    output.writer.flush().map_err(Error::from)
 }
 
 #[cfg(test)]
@@ -1073,20 +1187,194 @@ mod tests {
     #[test]
     fn a_field_that_does_not_fit_gives_its_key_back() {
         // Finding B9: the field that is left out leaves no trace, and the next
-        // field with the same name gets the plain key.
+        // field with the same name gets the plain key. A number is never
+        // cut, so one that has no room is left out whole.
         let mut options = LineOptions::new();
         options.timestamps = false;
         options.set_max_value_bytes(usize::MAX);
-        let big = "x".repeat(65_536);
+        // The first field takes all the room there is, cut to fit.
+        let big = "x".repeat(70_000);
         let fields = [
-            Field::new("k", Value::Str(&big)),
+            Field::new("big", Value::Str(&big)),
+            Field::new("k", Value::U64(u64::MAX)),
             Field::new("k", Value::Bool(true)),
             Field::new("k", Value::Bool(false)),
         ];
+        for format in [LineFormat::Text, LineFormat::Json] {
+            let text = line(format, &options, &fields);
+            assert!(text.len() <= LOG_MAX_LINE_BYTES);
+            // No field after the first had room, and none left a key behind.
+            assert_eq!(text.matches("k").count(), 0, "{format:?}");
+            assert!(text.contains("fields_dropped"), "{format:?}");
+        }
+        // With room for the small ones only: the number goes, the two
+        // booleans stay, and the first of them has the plain key.
+        for (format, gap, end) in [
+            (
+                LineFormat::Text,
+                20usize,
+                "x k=true k_2=false fields_dropped=1\n",
+            ),
+            (
+                LineFormat::Json,
+                22,
+                "x\",\"k\":true,\"k_2\":false,\"fields_dropped\":1}\n",
+            ),
+        ] {
+            let empty = line(format, &options, &[Field::new("fill", Value::Str("x"))]);
+            let closing = if format == LineFormat::Json { 2 } else { 1 };
+            let fill = "x".repeat(FIELD_LIMIT - (empty.len() - closing) - gap + 1);
+            let fields = [
+                Field::new("fill", Value::Str(&fill)),
+                Field::new("k", Value::U64(u64::MAX)),
+                Field::new("k", Value::Bool(true)),
+                Field::new("k", Value::Bool(false)),
+            ];
+            let text = line(format, &options, &fields);
+            assert!(text.ends_with(end), "{}", &text[text.len() - 80..]);
+            assert!(!text.contains(CUT_MARK));
+        }
+    }
+
+    #[test]
+    fn a_value_too_long_for_the_room_is_cut_to_fit() {
+        // G76. Defect D2 of the edge-case audit: with the largest value
+        // cap, a value of 65 450 bytes was left out with its key. It is
+        // now cut to the room the line has, with the cut mark.
+        let mut options = LineOptions::new();
+        options.timestamps = false;
+        options.set_max_value_bytes(65_536);
+        for format in [LineFormat::Text, LineFormat::Json] {
+            let closing = if format == LineFormat::Json { 2 } else { 1 };
+            let head = line(format, &options, &[]).len() - closing;
+            let key = match format {
+                LineFormat::Text => " k=".len(),
+                LineFormat::Json => ",\"k\":".len(),
+            };
+            // What the value may take: the line up to the place where
+            // the fields must end, less the room kept for two quotes
+            // and a mark.
+            let room = FIELD_LIMIT - head - key - TEXT_OVERHEAD;
+            assert!(room > 65_300 && room < 65_450, "{room}");
+            for length in [
+                65_300usize,
+                65_400,
+                room - 1,
+                room,
+                room + 1,
+                65_450,
+                65_536,
+                70_000,
+                1_000_000,
+            ] {
+                let value = "Q".repeat(length);
+                let fields = [Field::new("k", Value::Str(&value))];
+                let text = line(format, &options, &fields);
+                assert!(text.len() <= LOG_MAX_LINE_BYTES, "{format:?} {length}");
+                assert!(!text.contains("fields_dropped"), "{format:?} {length}");
+                let kept = text.matches('Q').count();
+                assert_eq!(kept, length.min(room), "{format:?} {length}");
+                assert_eq!(
+                    text.contains(CUT_MARK),
+                    length > room,
+                    "{format:?} {length}"
+                );
+            }
+        }
+        // Bytes, a `Display` value and an error are cut in the same way.
+        let bytes = vec![0xABu8; 40_000];
+        let text = "d".repeat(70_000);
+        let error = Error::internal("a.b", "e".repeat(70_000));
+        for format in [LineFormat::Text, LineFormat::Json] {
+            for value in [
+                Value::Bytes(&bytes),
+                Value::Display(&text),
+                Value::Debug(&text),
+                Value::Error(&error),
+            ] {
+                let fields = [Field::new("k", value)];
+                let text = line(format, &options, &fields);
+                assert!(text.len() <= LOG_MAX_LINE_BYTES);
+                assert!(text.len() > 64_000, "{format:?} {}", text.len());
+                assert!(text.contains(CUT_MARK), "{format:?}");
+                assert!(!text.contains("fields_dropped"), "{format:?}");
+            }
+        }
+        // When not even the key and the mark fit, the field is left out
+        // and counted.
+        let fill = "x".repeat(FIELD_LIMIT - 40);
+        let fields = [
+            Field::new("fill", Value::Str(&fill)),
+            Field::new("k", Value::Str("some text")),
+        ];
+        for format in [LineFormat::Text, LineFormat::Json] {
+            let text = line(format, &options, &fields);
+            assert!(!text.contains("k="), "{format:?}");
+            assert!(!text.contains("\"k\""), "{format:?}");
+            assert!(text.contains("fields_dropped"), "{format:?}");
+        }
+        // A value that has room only for its mark is the mark alone.
+        let fill = "x".repeat(FIELD_LIMIT - 70);
+        let fields = [
+            Field::new("fill", Value::Str(&fill)),
+            Field::new("k", Value::Str("some text that is longer than the room")),
+        ];
         let text = line(LineFormat::Text, &options, &fields);
-        assert!(text.ends_with("\"login failed\" k=true k_2=false fields_dropped=1\n"));
-        let json = line(LineFormat::Json, &options, &fields);
-        assert!(json.ends_with(",\"k\":true,\"k_2\":false,\"fields_dropped\":1}\n"));
+        assert!(
+            text.contains(&format!(" k=\"{CUT_MARK}\"")) || text.contains("k=\"s"),
+            "{}",
+            &text[text.len() - 90..]
+        );
+        assert!(!text.contains("fields_dropped"));
+    }
+
+    #[test]
+    fn the_overhead_of_a_value_is_never_passed() {
+        // The numbers behind `value_overhead`: the worst value of each
+        // kind, with a cap of 0, takes no more than its overhead.
+        struct Fails;
+        impl fmt::Display for Fails {
+            fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+                Err(fmt::Error)
+            }
+        }
+        #[derive(Debug)]
+        struct Deep;
+        impl fmt::Display for Deep {
+            fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+                Err(fmt::Error)
+            }
+        }
+        impl std::error::Error for Deep {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                // A chain that never ends: the walk stops at 32 causes.
+                Some(self)
+            }
+        }
+        // A code of the longest kind there is, 64 bytes.
+        let code: &'static str = "a.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let code = &code[..64];
+        assert!(crate::error::is_valid_code(code));
+        let own = Error::new(ErrorKind::PermissionDenied, code, "m").with_source(Deep);
+        assert_eq!(own.code(), code);
+        for format in [LineFormat::Text, LineFormat::Json] {
+            for value in [
+                Value::Str("text"),
+                Value::Display(&Fails),
+                Value::Error(&Deep),
+                Value::Error(&own),
+            ] {
+                let mut out = Buf::new();
+                write_value(&mut out, format, 0, &value).unwrap();
+                assert!(
+                    out.len() <= value_overhead(format, &value),
+                    "{format:?} {} {}",
+                    out.len(),
+                    out.text
+                );
+            }
+        }
+        assert!(ErrorKind::PermissionDenied.as_str().len() <= 32);
     }
 
     #[test]
@@ -1103,9 +1391,204 @@ mod tests {
             }
         }
         let mut never = Never(0);
-        let error = write_all_bounded(&mut never, b"line\n").unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
-        assert_eq!(never.0, LOG_MAX_WRITE_INTERRUPTS);
+        let failure = write_all_bounded(&mut never, b"line\n").err().unwrap();
+        assert_eq!(failure.error.kind(), std::io::ErrorKind::Interrupted);
+        assert!(!failure.wrote_some);
+        // Defect D6 of the edge-case audit: 1 024 retries, so the
+        // 1 025th interrupted write in a row is the error. The random
+        // source counts in the same way.
+        assert_eq!(never.0, LOG_MAX_WRITE_INTERRUPTS + 1);
+        assert_eq!(never.0, 1_025);
+    }
+
+    /// Answers `Interrupted` a set number of times, then takes
+    /// everything.
+    struct InterruptedFirst {
+        left: usize,
+        taken: Vec<u8>,
+    }
+
+    impl Write for InterruptedFirst {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.left > 0 {
+                self.left -= 1;
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            self.taken.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_exact_number_of_interrupted_writes_that_is_borne() {
+        // G80, defect D6: 1 024 interrupted writes in a row and then a
+        // good one: the line is written. 1 025: an error.
+        for (interrupts, ok) in [(0, true), (1_023, true), (1_024, true), (1_025, false)] {
+            let mut writer = InterruptedFirst {
+                left: interrupts,
+                taken: Vec::new(),
+            };
+            let result = write_all_bounded(&mut writer, b"line\n");
+            assert_eq!(result.is_ok(), ok, "{interrupts}");
+            assert_eq!(
+                writer.taken.as_slice(),
+                if ok { &b"line\n"[..] } else { &b""[..] }
+            );
+        }
+        assert_eq!(
+            crate::limits::LOG_MAX_WRITE_INTERRUPTS,
+            crate::limits::RANDOM_MAX_INTERRUPTS
+        );
+    }
+
+    /// Takes `take` bytes of the first line it is given, then fails
+    /// once with `kind`; after that it takes everything.
+    struct Torn {
+        take: usize,
+        kind: Option<std::io::ErrorKind>,
+        out: Vec<u8>,
+    }
+
+    impl Write for Torn {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.take > 0 {
+                let count = self.take.min(bytes.len());
+                self.out.extend_from_slice(&bytes[..count]);
+                self.take -= count;
+                return Ok(count);
+            }
+            if let Some(kind) = self.kind.take() {
+                return Err(kind.into());
+            }
+            self.out.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn output(writer: impl Write + Send + 'static) -> Output {
+        Output {
+            writer: Box::new(writer),
+            in_line: false,
+        }
+    }
+
+    #[test]
+    fn a_half_written_line_is_ended_before_the_next_record() {
+        // Finding S3 of the security review, at the seam.
+        for take in [1usize, 3, 5] {
+            let torn = Torn {
+                take,
+                kind: Some(std::io::ErrorKind::WouldBlock),
+                out: Vec::new(),
+            };
+            let mut output = output(torn);
+            assert!(write_line_to(&mut output, b"first\n").is_err());
+            assert!(output.in_line);
+            write_line_to(&mut output, b"second\n").unwrap();
+            assert!(!output.in_line);
+            write_line_to(&mut output, b"third\n").unwrap();
+        }
+        // The bytes, read back through a writer the test can see.
+        use std::sync::Arc;
+        #[derive(Clone)]
+        struct Seen(Arc<Mutex<Torn>>);
+        impl Write for Seen {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for take in 0..=6usize {
+            let seen = Seen(Arc::new(Mutex::new(Torn {
+                take,
+                kind: Some(std::io::ErrorKind::WouldBlock),
+                out: Vec::new(),
+            })));
+            let mut output = output(seen.clone());
+            let first = write_line_to(&mut output, b"first\n");
+            let second = write_line_to(&mut output, b"second\n");
+            assert_eq!(second.is_ok(), take != 6);
+            write_line_to(&mut output, b"third\n").unwrap();
+            let out = String::from_utf8(seen.0.lock().unwrap().out.clone()).unwrap();
+            let expected = match take {
+                // Nothing was taken: no half line, no empty line.
+                0 => {
+                    assert!(first.is_err());
+                    "second\nthird\n".to_string()
+                }
+                // The whole line was taken (6 bytes): no error at all;
+                // the error then hits the second line with nothing taken.
+                6 => {
+                    assert!(first.is_ok());
+                    "first\nthird\n".to_string()
+                }
+                _ => {
+                    assert!(first.is_err());
+                    format!("{}\nsecond\nthird\n", &"first\n"[..take])
+                }
+            };
+            assert_eq!(out, expected, "take {take}");
+        }
+    }
+
+    #[test]
+    fn a_line_break_that_is_refused_keeps_the_next_record_out() {
+        // The writer takes half a line and then refuses everything: no
+        // record is glued to the half line, and the note stays.
+        struct HalfThenNothing(usize, Vec<u8>);
+        impl Write for HalfThenNothing {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.0 > 0 {
+                    self.0 -= 1;
+                    self.1.push(bytes[0]);
+                    return Ok(1);
+                }
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut output = output(HalfThenNothing(2, Vec::new()));
+        assert!(write_line_to(&mut output, b"first\n").is_err());
+        for _ in 0..5 {
+            assert!(write_line_to(&mut output, b"next\n").is_err());
+            assert!(output.in_line);
+        }
+    }
+
+    #[test]
+    fn a_writer_that_panics_leaves_the_note_set() {
+        struct Bomb(bool);
+        impl Write for Bomb {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if core::mem::take(&mut self.0) {
+                    panic!("writer");
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let shared = SharedWriter::new(Box::new(Bomb(true)));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut output = shared.0.lock().unwrap();
+            let _ = write_line_to(&mut output, b"first\n");
+        }));
+        assert!(caught.is_err());
+        let mut output = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(output.in_line);
+        write_line_to(&mut output, b"second\n").unwrap();
+        assert!(!output.in_line);
     }
 
     #[test]
@@ -1147,8 +1630,9 @@ mod tests {
                 Ok(())
             }
         }
-        let error = write_all_bounded(&mut Zero, b"x").unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+        let failure = write_all_bounded(&mut Zero, b"x").err().unwrap();
+        assert_eq!(failure.error.kind(), std::io::ErrorKind::WriteZero);
+        assert!(!failure.wrote_some);
         struct Liar;
         impl Write for Liar {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

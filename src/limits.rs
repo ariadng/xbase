@@ -54,6 +54,10 @@ pub(crate) const LOG_MAX_LINE_BYTES: usize = 65_536;
 /// Longest log key, in bytes, before it is cut.
 pub(crate) const LOG_MAX_KEY_BYTES: usize = 64;
 
+/// Bytes of a log key that the redaction check reads. A longer key is
+/// hidden without being read.
+pub(crate) const LOG_REDACT_KEY_BYTES: usize = 1_024;
+
 /// Lines a `MemorySink` keeps. The oldest are dropped first.
 pub(crate) const MEMORY_SINK_MAX_LINES: usize = 10_000;
 
@@ -92,6 +96,7 @@ mod tests {
         assert_eq!(LOG_MAX_FIELDS, 64);
         assert_eq!(LOG_MAX_LINE_BYTES, 65_536);
         assert_eq!(LOG_MAX_KEY_BYTES, 64);
+        assert_eq!(LOG_REDACT_KEY_BYTES, 1_024);
         assert_eq!(MEMORY_SINK_MAX_LINES, 10_000);
         assert_eq!(RANDOM_MAX_INTERRUPTS, 1_024);
         assert_eq!(LOG_MAX_WRITE_INTERRUPTS, 1_024);
