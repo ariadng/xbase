@@ -61,12 +61,29 @@
 //!    `[redacted]`. The type decides it, and no setting turns it off.
 //! 2. [`redacted()`] hides one field at the place of the call.
 //! 3. The built-in sinks hide the value of every field whose key
-//!    contains a word such as `password`, `token` or `secret`. A sink
-//!    can be given more words, or told not to use the list.
+//!    contains one of these words: `password`, `passwd`, `secret`,
+//!    `token`, `authorization`, `api_key`, `apikey`, `cookie`,
+//!    `credential`, `private_key`, `session`. Keys and words are
+//!    compared in lower case with `_`, `-`, `.` and spaces taken out,
+//!    so `userPassword`, `X-Api-Key`, `privateKey` and `private.key`
+//!    are hidden too. A sink can be given more words, or told not to
+//!    use the list.
 //!
-//! The message is not searched. A secret that is put into the message
-//! text is written. Keep secrets in fields, and best of all in a
-//! `Secret`.
+//! What none of them does:
+//!
+//! - **The message is not searched.** A secret that is put into the
+//!   message text is written.
+//! - **The text of a value is not searched.** A field is hidden by its
+//!   key or by its type, never by what its value prints. A struct
+//!   logged with [`debug`] shows every one of its members, also one
+//!   named `password`; only a member that is a `Secret` prints as
+//!   `Secret([redacted])`. The same holds for [`display`].
+//! - Keys that the word list does not know are shown: `pwd`, `pass`,
+//!   `auth`, `bearer`, `key`, `access_key`, `jwt`, `signature`, `otp`,
+//!   `pin`, `cvv`, `card_number`, `dsn`, `database_url`. Add words with
+//!   `redact_keys`.
+//!
+//! Keep secrets in fields, and best of all in a `Secret`.
 //!
 //! The built-in sinks also escape every string, so that one record is
 //! always exactly one line and no control character reaches a terminal.
@@ -82,14 +99,30 @@
 //! - A sink that panics, or a message or value whose `Display` panics,
 //!   is caught and counted in `sink_panics`. The record is lost, the
 //!   caller goes on, and the next record is written as usual.
+//! - What a sink hands back is let go of inside the same caught region:
+//!   the error it returns (whose cause may be of a type with a `Drop`
+//!   that panics), the payload of its panic, and the sink itself when
+//!   xbase drops the last handle to a replaced or scoped logger. A
+//!   panic there is counted in `sink_panics` too.
 //! - A log call made while the same thread is already inside one (a sink
 //!   that logs, a `Display` value that logs) is dropped and counted in
 //!   `reentrant_dropped`. So a sink cannot call itself for ever.
+//! - A writer that reports every write as interrupted is given up on
+//!   after 1 024 tries in a row; the record is counted in
+//!   `write_errors`.
 //! - No lock is held while a sink or a value of the caller runs. A sink
 //!   may call [`set_logger`], [`clear_logger`] or [`set_level`].
 //!
 //! The limits, said plainly:
 //!
+//! - The expressions of a macro call, and the `to_value` of each value,
+//!   run in the caller before the log call begins. A panic there is not
+//!   inside the log call and is not caught.
+//! - A writer that blocks inside `write`, or loops there, cannot be
+//!   helped by any library. The lock of the sink is held meanwhile.
+//! - A [`Logger`] you get back from [`set_logger`] or [`clear_logger`]
+//!   is yours. Its sink is dropped in your code when you drop the last
+//!   handle.
 //! - With `panic = "abort"` a panic cannot be caught by anyone. A sink
 //!   or a `Display` value that panics then ends the program.
 //! - A caught panic is not silent. Rust runs the panic hook before the
@@ -108,7 +141,7 @@
 //! until the guard is dropped, and [`MemorySink`] keeps the lines so
 //! that the test can read them:
 //!
-//! ```no_run
+//! ```
 //! fn code_under_test() {
 //!     xbase::info!(target: "mylib", "done", count = 2);
 //! }

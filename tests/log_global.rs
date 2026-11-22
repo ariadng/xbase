@@ -1081,3 +1081,222 @@ fn fields_reach_the_program_logger_unchanged() {
     );
     drop(log::clear_logger());
 }
+
+// ------------------------------------- finding B1 of the wave 1 review
+
+/// A cause that panics when it is dropped.
+#[derive(Debug)]
+struct DropBomb;
+
+impl fmt::Display for DropBomb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a cause that panics when dropped")
+    }
+}
+
+impl std::error::Error for DropBomb {}
+
+impl Drop for DropBomb {
+    fn drop(&mut self) {
+        panic!("dropped (this panic is part of a test)");
+    }
+}
+
+/// A sink whose `write` and `flush` return an error that panics when it
+/// is dropped: directly, or two causes down.
+struct ReturnsBomb {
+    deep: bool,
+}
+
+impl ReturnsBomb {
+    fn error(&self) -> xbase::Error {
+        let error = xbase::Error::internal("test.sink.bomb", "failed").with_source(DropBomb);
+        if self.deep {
+            xbase::Error::internal("test.sink.bomb", "outer")
+                .with_source(xbase::Error::internal("test.sink.bomb", "middle").with_source(error))
+        } else {
+            error
+        }
+    }
+}
+
+impl Sink for ReturnsBomb {
+    fn write(&self, _: &Record<'_>) -> xbase::Result<()> {
+        Err(self.error())
+    }
+    fn flush(&self) -> xbase::Result<()> {
+        Err(self.error())
+    }
+}
+
+#[test]
+fn an_error_that_panics_when_dropped_does_not_get_out_of_a_log_call() {
+    // G63 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // Finding B1 of the wave 1 review: the error a sink returned was
+    // dropped after the caught region, and the panic of its cause went
+    // up into the code that logged. A panic that gets out here fails
+    // the test; `within` runs the calls on a thread of their own.
+    let _serial = serial();
+    for deep in [false, true] {
+        let moved_by = within(20, move || {
+            let mut moves = Vec::new();
+            let mut step = |work: &dyn Fn()| {
+                let before = log::stats();
+                work();
+                moves.push(moved(before));
+            };
+            // A logger held by the caller.
+            let logger = Logger::new(ReturnsBomb { deep });
+            step(&|| logger.log(Level::Error, "t", &"m", &[]));
+            step(&|| logger.flush());
+            // The logger of the program, through the macros.
+            drop(log::set_logger(logger.clone()));
+            step(&|| xbase::error!(target: "t", "m", n = 1));
+            step(&|| xbase::log!(Level::Info, "m"));
+            step(&|| log::flush());
+            step(&|| drop(log::flush_guard()));
+            drop(log::clear_logger());
+            // A scoped logger.
+            {
+                let _scope = log::scoped(logger.clone());
+                step(&|| xbase::warn!("m"));
+                step(&|| log::flush());
+            }
+            moves
+        });
+        // Every call: no re-entry, no write error, one caught panic.
+        assert_eq!(moved_by, vec![(0, 0, 1); 8], "deep: {deep}");
+    }
+    // Logging still works afterwards.
+    let (keep, logger) = keep_logger();
+    logger.log(Level::Info, "t", &"after", &[]);
+    assert_eq!(keep.lines().len(), 1);
+}
+
+/// A sink that panics when it is dropped.
+struct BombSink(Arc<AtomicUsize>);
+
+impl Sink for BombSink {
+    fn write(&self, _: &Record<'_>) -> xbase::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for BombSink {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        panic!("the sink was dropped (this panic is part of a test)");
+    }
+}
+
+#[test]
+fn a_sink_that_panics_when_dropped_is_caught_wherever_xbase_drops_it() {
+    // G63 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // The same class as B1: every place where xbase itself lets go of
+    // the last handle to a logger does so behind the guard.
+    let _serial = serial();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let bomb = {
+        let drops = Arc::clone(&drops);
+        move || Logger::new(BombSink(Arc::clone(&drops)))
+    };
+
+    // `init` and `init_json` replace the logger of the program.
+    drop(log::set_logger(bomb()));
+    let before = log::stats();
+    log::init(LevelFilter::Off);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(moved(before), (0, 0, 1));
+    drop(log::set_logger(bomb()));
+    log::init_json(LevelFilter::Off);
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+    assert_eq!(moved(before), (0, 0, 2));
+    drop(log::clear_logger());
+
+    // The end of a scope.
+    let before = log::stats();
+    let scope = log::scoped(bomb());
+    xbase::info!("m");
+    drop(scope);
+    assert_eq!(drops.load(Ordering::SeqCst), 3);
+    assert_eq!(moved(before), (0, 0, 1));
+
+    // Scopes dropped out of order, each with such a sink.
+    let before = log::stats();
+    let first = log::scoped(bomb());
+    let second = log::scoped(bomb());
+    drop(first);
+    drop(second);
+    assert_eq!(drops.load(Ordering::SeqCst), 5);
+    assert_eq!(moved(before), (0, 0, 2));
+
+    // A thread that ends with a guard it forgot.
+    let before = log::stats();
+    let make = bomb.clone();
+    std::thread::spawn(move || {
+        std::mem::forget(log::scoped(make()));
+        xbase::info!("m");
+    })
+    .join()
+    .expect("the thread must end without a panic");
+    assert_eq!(drops.load(Ordering::SeqCst), 6);
+    assert_eq!(moved(before), (0, 0, 1));
+    assert!(!log::enabled(Level::Error));
+
+    // A sink that drops the last handle to another logger while it
+    // writes: the drop happens inside the log call, and is caught there.
+    struct Holder(Mutex<Option<Logger>>);
+    impl Sink for Holder {
+        fn write(&self, _: &Record<'_>) -> xbase::Result<()> {
+            let held = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(held);
+            Ok(())
+        }
+    }
+    let before = log::stats();
+    let logger = Logger::new(Holder(Mutex::new(Some(bomb()))));
+    logger.log(Level::Info, "t", &"m", &[]);
+    assert_eq!(drops.load(Ordering::SeqCst), 7);
+    assert_eq!(moved(before), (0, 0, 1));
+    logger.log(Level::Info, "t", &"m", &[]);
+    assert_eq!(moved(before), (0, 0, 1));
+
+    // A logger that the caller gets back is the caller's: its sink is
+    // dropped where the caller drops it, and the panic is the caller's.
+    drop(log::set_logger(bomb()));
+    let mine = log::clear_logger().expect("a logger was set");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(mine)));
+    assert!(result.is_err());
+    assert_eq!(drops.load(Ordering::SeqCst), 8);
+}
+
+#[test]
+fn a_panic_payload_that_panics_when_dropped_is_caught_in_every_path() {
+    // G63 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    let _serial = serial();
+    struct PayloadBomb;
+    impl Drop for PayloadBomb {
+        fn drop(&mut self) {
+            panic!("the payload was dropped (this panic is part of a test)");
+        }
+    }
+    struct Throws;
+    impl Sink for Throws {
+        fn write(&self, _: &Record<'_>) -> xbase::Result<()> {
+            std::panic::panic_any(PayloadBomb)
+        }
+        fn flush(&self) -> xbase::Result<()> {
+            std::panic::panic_any(PayloadBomb)
+        }
+    }
+    let before = log::stats();
+    let logger = Logger::new(Throws);
+    logger.log(Level::Error, "t", &"m", &[]);
+    logger.flush();
+    drop(log::set_logger(logger));
+    xbase::error!("m");
+    log::flush();
+    drop(log::flush_guard());
+    drop(log::clear_logger());
+    assert_eq!(moved(before), (0, 0, 5));
+}

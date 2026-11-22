@@ -392,8 +392,11 @@ fn every_place_is_escaped(c: char) {
         (
             "own",
             object(&[
-                // An error of xbase escapes its own text.
-                ("message", string(&own.to_string())),
+                // The stored message comes back as it was given: the
+                // line escapes it once, not on top of the escapes of
+                // the error's own `Display` (the double escape of the
+                // wave 1 review).
+                ("message", string(&s)),
                 ("code", string("app.x.y")),
                 ("kind", string("internal")),
                 ("causes", strings(&[])),
@@ -1090,7 +1093,7 @@ impl Kept {
             Kept::OwnError(e) => {
                 let cause = e.chain().nth(1).unwrap().to_string();
                 object(&[
-                    ("message", string(&e.to_string())),
+                    ("message", string(e.message())),
                     ("code", string(e.code())),
                     ("kind", string(e.kind().as_str())),
                     ("causes", strings(&[&cause])),
@@ -1107,7 +1110,9 @@ impl Kept {
 
 /// The redaction rule, written apart from the library.
 fn hidden_by_key(key: &str) -> bool {
-    let folded = key.to_lowercase().replace(['-', '.', ' '], "_");
+    // Finding B11 of the wave 1 review: the separators are taken out,
+    // of the key and of the words, so camel case is caught too.
+    let folded = key.to_lowercase().replace(['-', '.', ' ', '_'], "");
     [
         "password",
         "passwd",
@@ -1122,7 +1127,7 @@ fn hidden_by_key(key: &str) -> bool {
         "session",
     ]
     .iter()
-    .any(|word| folded.contains(word))
+    .any(|word| folded.contains(&word.replace('_', "")))
 }
 
 fn random_key(rng: &mut Rng) -> String {
@@ -1219,4 +1224,131 @@ fn random_records_give_valid_json_that_reads_back() {
         }
         assert_eq!(parsed, Json::Object(expected), "case {case}: {line:?}");
     }
+}
+
+// ---------------------------------------------------------------------
+// Findings of the wave 1 review (docs/review/wave1-errors-logging.md).
+// ---------------------------------------------------------------------
+
+#[test]
+fn an_f32_is_a_number_in_its_own_shortest_form() {
+    // G66 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // G19, and finding B7 of the wave 1 review: `0.1f32` was written as
+    // `0.10000000149011612`.
+    let rest = fields_of(&[
+        Field::new("a", 0.1f32.to_value()),
+        Field::new("b", 1.5f32.to_value()),
+        Field::new("c", (-0.0f32).to_value()),
+        Field::new("d", f32::MAX.to_value()),
+        Field::new("e", f32::from_bits(1).to_value()),
+        Field::new("g", f32::NAN.to_value()),
+        Field::new("h", f32::INFINITY.to_value()),
+        Field::new("i", f32::NEG_INFINITY.to_value()),
+        Field::new("j", Some(0.3f32).to_value()),
+        Field::new("k", Value::F32(2.5)),
+    ]);
+    assert_eq!(
+        rest,
+        "\"a\":0.1,\"b\":1.5,\"c\":-0.0,\"d\":3.4028235e38,\"e\":1e-45,\
+         \"g\":\"NaN\",\"h\":\"inf\",\"i\":\"-inf\",\"j\":0.3,\"k\":2.5"
+    );
+    // Every finite `f32` that is tried gives a JSON number that reads
+    // back as the same `f32`.
+    let mut rng = Rng::new(common::DEFAULT_SEED);
+    for _ in 0..2_000 {
+        let value = f32::from_bits(rng.next_u64() as u32);
+        let parsed = object_of(&"m", &[Field::new("x", value.to_value())]);
+        let member = parsed.get("x").unwrap();
+        if value.is_finite() {
+            let Json::Number(text) = member else {
+                panic!("not a number: {member:?}");
+            };
+            assert_eq!(text.parse::<f32>().unwrap().to_bits(), value.to_bits());
+        } else {
+            assert!(matches!(member, Json::String(_)), "{member:?}");
+        }
+    }
+}
+
+#[test]
+fn a_display_value_can_be_made_inside_the_field() {
+    // G67 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // Finding B8 of the wave 1 review.
+    use xbase::log::{debug, display};
+    let addr = std::net::Ipv4Addr::LOCALHOST;
+    let list = vec![1, 2];
+    let fields = [
+        Field::new("addr", display(&addr).into_value()),
+        Field::new("list", Value::from(debug(&list))),
+    ];
+    assert_eq!(
+        fields_of(&fields),
+        "\"addr\":\"127.0.0.1\",\"list\":\"[1, 2]\""
+    );
+}
+
+#[test]
+fn an_xbase_error_reads_back_as_it_was_given() {
+    // G70 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // G8, G10, G21, and the "known double escape" of the wave 1
+    // review: the `message` of an error of xbase held the already
+    // escaped text, so a JSON reader got `a\nb` with a backslash and an
+    // `n`, not the line break. Every other value read back; this one
+    // did not. The same for a cause that is an error of xbase.
+    let low = xbase::Error::invalid_input("app.c.d", "low\tpart \"q\" \\ \u{202e}");
+    let error = xbase::Error::internal("app.x.y", "a\nb\u{0}")
+        .context("frame\r\u{1b}[0m")
+        .with_source(low);
+    let parsed = object_of(&"m", &[Field::new("error", error.to_value())]);
+    assert_eq!(
+        parsed.get("error"),
+        Some(&object(&[
+            ("message", string("frame\r\u{1b}[0m: a\nb\u{0}")),
+            ("code", string("app.x.y")),
+            ("kind", string("internal")),
+            ("causes", strings(&["low\tpart \"q\" \\ \u{202e}"])),
+        ]))
+    );
+    // The JSON source has each character escaped once.
+    let rest = fields_of(&[Field::new(
+        "e",
+        xbase::Error::internal("app.x.y", "a\nb").to_value(),
+    )]);
+    assert_eq!(
+        rest,
+        "\"e\":{\"message\":\"a\\nb\",\"code\":\"app.x.y\",\"kind\":\"internal\",\"causes\":[]}"
+    );
+}
+
+#[test]
+fn an_error_converted_from_std_says_its_text_once() {
+    // G70 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // Finding B13 of the wave 1 review: the message and the first cause
+    // were the same text.
+    let converted = xbase::Error::from(std::io::Error::other("x")).context("saving");
+    let parsed = object_of(&"m", &[Field::new("error", converted.to_value())]);
+    assert_eq!(
+        parsed.get("error"),
+        Some(&object(&[
+            ("message", string("saving: x")),
+            ("code", string("std.io")),
+            ("kind", string("io")),
+            ("causes", strings(&[])),
+        ]))
+    );
+    // Below another error.
+    let top = xbase::Error::internal("app.x.y", "top")
+        .with_source(xbase::Error::from(std::io::Error::other("disk")));
+    let parsed = object_of(&"m", &[Field::new("error", top.to_value())]);
+    assert_eq!(
+        parsed.get("error").and_then(|e| e.get("causes")),
+        Some(&strings(&["disk"]))
+    );
+    // A cause set by hand is always written.
+    let same = xbase::Error::internal("app.x.y", "same").with_source(Foreign::chain(&["same"]));
+    let parsed = object_of(&"m", &[Field::new("error", same.to_value())]);
+    assert_eq!(
+        parsed.get("error").and_then(|e| e.get("causes")),
+        Some(&strings(&["same"]))
+    );
 }

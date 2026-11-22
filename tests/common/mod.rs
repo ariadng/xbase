@@ -23,6 +23,8 @@
 //! - [`json`]: a small strict JSON checker. It refuses everything RFC
 //!   8259 refuses, and also duplicate keys. The log tests run every JSON
 //!   line through it.
+//! - [`text_line`]: a strict reader for the text log line, so that "a
+//!   field cannot be forged" is tested by reading the line back.
 //! - [`first_unsafe_char`]: finds a raw control, direction or invisible
 //!   character in output. It holds its own copy of the escape set, on
 //!   purpose: a test must not ask the library what the library should
@@ -87,7 +89,15 @@ pub const HOSTILE_CHARS: &[char] = &[
 /// The set: C0 controls, DEL, C1 controls, U+2028, U+2029, the direction
 /// controls (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to
 /// U+2069), invisible characters (U+200B to U+200D, U+2060, U+FEFF,
-/// U+FFF9 to U+FFFB) and the tag block (U+E0000 to U+E007F).
+/// U+FFF9 to U+FFFB) and the tag block (U+E0000 to U+E007F); and the
+/// characters the orchestrator added to the proposal's list: U+00AD,
+/// U+034F, U+115F, U+1160, U+17B4, U+17B5, U+180B to U+180F, U+2061 to
+/// U+2064, U+206A to U+206F, U+3164, U+FFA0. Variation selectors are
+/// not in the set, on purpose: emoji need them.
+///
+/// This is a copy of the set in `src/util/escape.rs`, kept by hand. A
+/// test in `tests/common_check.rs` compares it, for every scalar value,
+/// with the ranges written out a third time.
 pub fn first_unsafe_char(text: &str) -> Option<char> {
     text.chars().find(|&c| {
         let cp = u32::from(c);
@@ -733,5 +743,172 @@ pub mod json {
             }
             Ok(())
         }
+    }
+}
+
+/// A strict reader for the text log line of `TextSink`:
+/// `[time ]LEVEL target "message" key=value ...`. It is written apart
+/// from the library, so a test that says "a field cannot be forged"
+/// can prove it by reading the line back, not by searching it.
+///
+/// Refused: a level that is not one of the five, a message without
+/// quotes, a bare value with a character that is not a letter or digit
+/// of ASCII or one of `_.:/@+-`, a key with a character that is not
+/// one of those without `:/@+`, an empty key or one over 64 bytes, a
+/// key that is there twice, an escape the sink never writes, a quote
+/// that is not closed, two spaces in a row, and anything after the
+/// last value.
+pub mod text_line {
+    /// One value of a text line as it was read back.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Token {
+        pub text: String,
+        pub quoted: bool,
+    }
+
+    impl Token {
+        pub fn bare(text: &str) -> Token {
+            Token {
+                text: text.to_string(),
+                quoted: false,
+            }
+        }
+
+        pub fn quoted(text: &str) -> Token {
+            Token {
+                text: text.to_string(),
+                quoted: true,
+            }
+        }
+    }
+
+    /// A text line read back.
+    #[derive(Debug)]
+    pub struct TextLine {
+        pub time: Option<String>,
+        pub level: String,
+        pub target: Token,
+        pub message: Token,
+        pub fields: Vec<(String, Token)>,
+    }
+
+    impl TextLine {
+        pub fn get(&self, key: &str) -> Option<&Token> {
+            self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        }
+    }
+
+    pub fn is_bare_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || "_.:/@+-".contains(c)
+    }
+
+    pub fn is_key_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || "_.-".contains(c)
+    }
+
+    /// Reads one value at the start of `rest`: quoted, or bare. Gives the
+    /// value and what follows it.
+    pub fn read_token(rest: &str) -> Result<(Token, &str), String> {
+        if let Some(inner) = rest.strip_prefix('"') {
+            let mut text = String::new();
+            let mut chars = inner.char_indices();
+            while let Some((at, c)) = chars.next() {
+                match c {
+                    '"' => {
+                        let token = Token { text, quoted: true };
+                        return Ok((token, &inner[at + 1..]));
+                    }
+                    '\\' => match chars.next().map(|(_, c)| c) {
+                        Some('n') => text.push('\n'),
+                        Some('r') => text.push('\r'),
+                        Some('t') => text.push('\t'),
+                        Some('\\') => text.push('\\'),
+                        Some('"') => text.push('"'),
+                        Some('u') => {
+                            if chars.next().map(|(_, c)| c) != Some('{') {
+                                return Err("\\u without {".to_string());
+                            }
+                            let mut hex = String::new();
+                            loop {
+                                match chars.next().map(|(_, c)| c) {
+                                    Some('}') => break,
+                                    Some(c) if c.is_ascii_hexdigit() && !c.is_ascii_uppercase() => {
+                                        hex.push(c)
+                                    }
+                                    other => return Err(format!("bad \\u escape: {other:?}")),
+                                }
+                            }
+                            let code = u32::from_str_radix(&hex, 16).map_err(|e| e.to_string())?;
+                            text.push(char::from_u32(code).ok_or("not a character")?);
+                        }
+                        other => return Err(format!("unknown escape {other:?}")),
+                    },
+                    c => text.push(c),
+                }
+            }
+            return Err("a quote is never closed".to_string());
+        }
+        if let Some(after) = rest.strip_prefix("[redacted]") {
+            return Ok((Token::bare("[redacted]"), after));
+        }
+        let end = rest.find(|c| !is_bare_char(c)).unwrap_or(rest.len());
+        if end == 0 {
+            return Err(format!("no value at {rest:?}"));
+        }
+        Ok((Token::bare(&rest[..end]), &rest[end..]))
+    }
+
+    /// Reads a whole text line, strictly. Anything the format does not
+    /// allow is an error.
+    pub fn parse_text_line(line: &str, with_time: bool) -> Result<TextLine, String> {
+        let mut rest = line.strip_suffix('\n').ok_or("no line break")?;
+        let mut time = None;
+        if with_time {
+            let stamp = rest.get(..24).ok_or("too short for a time")?;
+            rest = rest[24..]
+                .strip_prefix(' ')
+                .ok_or("no space after the time")?;
+            time = Some(stamp.to_string());
+        }
+        let level = rest.get(..5).ok_or("too short for a level")?.to_string();
+        if !["TRACE", "DEBUG", "INFO ", "WARN ", "ERROR"].contains(&level.as_str()) {
+            return Err(format!("bad level {level:?}"));
+        }
+        rest = rest[5..]
+            .strip_prefix(' ')
+            .ok_or("no space after the level")?;
+        let (target, after) = read_token(rest)?;
+        rest = after.strip_prefix(' ').ok_or("no space after the target")?;
+        let (message, after) = read_token(rest)?;
+        if !message.quoted {
+            return Err("the message is not quoted".to_string());
+        }
+        rest = after;
+        let mut fields = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        while !rest.is_empty() {
+            rest = rest.strip_prefix(' ').ok_or("no space before a field")?;
+            let end = rest.find('=').ok_or("a field without =")?;
+            let key = &rest[..end];
+            if key.is_empty() || !key.chars().all(is_key_char) {
+                return Err(format!("bad key {key:?}"));
+            }
+            if key.len() > 64 {
+                return Err(format!("a key of {} bytes", key.len()));
+            }
+            if !seen.insert(key.to_string()) {
+                return Err(format!("the key {key:?} is there twice"));
+            }
+            let (value, after) = read_token(&rest[end + 1..])?;
+            fields.push((key.to_string(), value));
+            rest = after;
+        }
+        Ok(TextLine {
+            time,
+            level,
+            target,
+            message,
+            fields,
+        })
     }
 }

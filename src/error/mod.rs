@@ -44,11 +44,56 @@
 //!   message, joined by `": "`. The cause is not printed.
 //! - `{:?}` and [`Error::report`] print the report: that line, the code
 //!   and the kind, the attributes, and one `caused by:` line per cause.
+//!   The exact form, and why data cannot imitate its parts, is written
+//!   down at [`Report`].
 //!
 //! Control characters, characters that change the direction of text and
-//! invisible characters are escaped in all of these, so an error can never
-//! start a new line or reorder what a reader sees. [`Error::message`]
-//! returns the stored text unchanged.
+//! the invisible characters listed below are escaped in all of these, so
+//! an error can never start a new line or reorder what a reader sees.
+//! [`Error::message`] returns the stored text unchanged.
+//!
+//! Escaped are: the C0 and C1 controls and DEL; the line and paragraph
+//! separators; the direction controls; the zero-width and other invisible
+//! characters U+00AD, U+034F, U+115F, U+1160, U+17B4, U+17B5, U+180B to
+//! U+180F, U+200B to U+200D, U+2060 to U+2064, U+206A to U+206F, U+3164,
+//! U+FEFF, U+FFA0, U+FFF9 to U+FFFB; and the tag block. Variation
+//! selectors are **not** escaped, because emoji need them. Spaces of
+//! every kind, private-use characters and the remaining format characters
+//! are not escaped either; none of them can break a line or change the
+//! direction of text.
+//!
+//! # Foreign code inside an error
+//!
+//! A cause can be of any type, and so can the payload of a converted
+//! `std::io::Error`. Their `Display` and `Drop` are code that xbase does
+//! not control:
+//!
+//! - When such a `Display` **returns an error**, xbase never turns that
+//!   into a panic. The text written so far is kept and `<display failed>`
+//!   is put after it. The text of one foreign error is cut at 8 192
+//!   bytes, with `…<cut>` after it.
+//! - When such a `Display` or `Drop` **panics**, the panic passes through
+//!   the method of [`Error`] that called it (`{:?}`, [`Error::report`],
+//!   a conversion with `?`, dropping the error). xbase cannot stop a
+//!   panic raised inside code of the caller. Inside a log call it is
+//!   caught, like every panic there.
+//!
+//! # Long chains
+//!
+//! An error may be the cause of the next one any number of times (a
+//! retry loop that wraps the last failure). Dropping, cloning and
+//! printing such a chain use a fixed amount of stack, whatever its
+//! length. At most 1 024 causes are kept below one error: when
+//! [`Error::with_source`] is given an error that already has that many,
+//! the deepest ones are dropped, down to the nearest 512, and counted,
+//! and the report says `(N causes dropped)`. (When a clone still holds
+//! a part of the chain, that part cannot be changed and the cut is made
+//! above it.)
+//!
+//! A foreign error type that holds another error inside itself (also
+//! `std::io::Error::other(error)`) is dropped by its own code, one level
+//! of the stack per level of nesting. xbase can neither count nor unroll
+//! what is inside a foreign type.
 //!
 //! # Secrets
 //!
@@ -59,15 +104,18 @@
 //! # Caps
 //!
 //! An error keeps at most 32 context frames and 16 attributes. The cause
-//! chain is walked for at most 32 causes.
+//! chain is walked for at most 32 causes, and at most 1 024 causes are
+//! kept.
 
 use std::borrow::Cow;
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::limits::{ECHO_MAX_CHARS, MAX_ATTRS, MAX_CONTEXT_FRAMES};
-use crate::util::escape::write_plain_escaped;
+use crate::limits::{
+    CAUSE_DEPTH_AFTER_CUT, ECHO_MAX_CHARS, MAX_ATTRS, MAX_CAUSE_DEPTH, MAX_CONTEXT_FRAMES,
+};
+use crate::util::escape::{Form, write_escaped, write_plain_escaped};
 
 mod attr;
 mod code;
@@ -106,6 +154,12 @@ pub type Result<T, E = Error> = core::result::Result<T, E>;
 /// It is one pointer wide, `Send + Sync + 'static` and `Clone`. See the
 /// [module documentation](self) for what it holds and how it prints.
 ///
+/// No method of `Error` panics by itself, and none turns an `Err`
+/// returned by the `Display` of a cause into a panic. A cause is code of
+/// the caller, though: when its `Display` or its `Drop` panics, that
+/// panic passes through the method that ran it. See
+/// [Foreign code inside an error](self#foreign-code-inside-an-error).
+///
 /// # Examples
 ///
 /// ```
@@ -137,6 +191,45 @@ struct Inner {
     context_dropped: u32,
     attrs: Vec<(&'static str, Attr)>,
     source: Option<Arc<dyn StdError + Send + Sync + 'static>>,
+    /// The message is the text of the cause: this error was converted
+    /// from a std error. Printing both would say the same thing twice.
+    source_is_message: bool,
+    /// How many causes are below this error, as far as it can be
+    /// counted: a cause that is an [`Error`] counts itself and its own
+    /// number, a foreign cause counts as one.
+    cause_depth: u32,
+    /// Causes that were dropped below this error at the depth cap.
+    causes_dropped: u32,
+}
+
+/// The type of a stored cause.
+type Cause = Arc<dyn StdError + Send + Sync + 'static>;
+
+/// The cause as an [`Error`] that may be changed: only when it is one,
+/// and no clone shares it.
+fn own_error_mut(cause: &mut Cause) -> Option<&mut Error> {
+    let cause: &mut (dyn StdError + Send + Sync + 'static) = Arc::get_mut(cause)?;
+    cause.downcast_mut::<Error>()
+}
+
+/// Lets go of the cause chain without recursion.
+///
+/// Left to itself, dropping an error drops its cause, which drops its
+/// cause, and so on: one level of the stack per cause, and a long chain
+/// overflows the stack. Here each cause that is an [`Error`] held by
+/// nobody else has its own cause taken out before it is dropped, so the
+/// chain is walked in a loop. A cause that a clone still holds is left
+/// alone; its last holder unrolls it the same way.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let mut next = self.source.take();
+        while let Some(mut cause) = next {
+            next = match own_error_mut(&mut cause) {
+                Some(error) => error.0.source.take(),
+                None => None,
+            };
+        }
+    }
 }
 
 impl Error {
@@ -175,6 +268,9 @@ impl Error {
             context_dropped: 0,
             attrs: Vec::new(),
             source: None,
+            source_is_message: false,
+            cause_depth: 0,
+            causes_dropped: 0,
         };
         if !is_valid_code(code) {
             inner.code = codes::ERROR_BAD_CODE;
@@ -357,6 +453,12 @@ impl Error {
 
     /// Sets the cause of this error. A second call replaces the first.
     ///
+    /// At most 1 024 causes are kept below one error. When `source` is
+    /// an [`Error`] that already has that many, its deepest causes are
+    /// dropped, down to the nearest 512, and counted; the report then
+    /// says `(N causes dropped)`. The nearest causes, the ones a report
+    /// shows, always stay.
+    ///
     /// # Examples
     ///
     /// ```
@@ -368,8 +470,116 @@ impl Error {
     /// ```
     #[must_use]
     pub fn with_source(mut self, source: impl StdError + Send + Sync + 'static) -> Error {
-        self.0.source = Some(Arc::new(source));
+        let mut source: Cause = Arc::new(source);
+        let mut depth = 1u32;
+        let mut dropped = 0u32;
+        // The handle was made on the line above, so nothing shares it.
+        if let Some(cause) = own_error_mut(&mut source) {
+            if cause.0.cause_depth >= MAX_CAUSE_DEPTH {
+                cause.trim_causes(CAUSE_DEPTH_AFTER_CUT);
+            }
+            depth = cause.0.cause_depth.saturating_add(1);
+            dropped = cause.0.causes_dropped;
+        }
+        self.0.source = Some(source);
+        self.0.source_is_message = false;
+        self.0.cause_depth = depth;
+        self.0.causes_dropped = dropped;
         self
+    }
+
+    /// As [`with_source`](Error::with_source), for a std error whose
+    /// text is already the message of this error. Reports and log lines
+    /// then print the text once.
+    pub(crate) fn with_source_as_message(
+        self,
+        source: impl StdError + Send + Sync + 'static,
+    ) -> Error {
+        let mut error = self.with_source(source);
+        error.0.source_is_message = true;
+        error
+    }
+
+    /// True when the message of this error is the text of its cause, so
+    /// that whoever prints both leaves the cause out.
+    pub(crate) fn message_repeats_cause(&self) -> bool {
+        self.0.source_is_message
+    }
+
+    /// The cause as an [`Error`] that may be changed.
+    fn own_cause_mut(&mut self) -> Option<&mut Error> {
+        own_error_mut(self.0.source.as_mut()?)
+    }
+
+    /// Cuts the cause chain so that at most `keep` causes stay below
+    /// this error, and counts the ones that went, on this error and on
+    /// every cause that stays.
+    ///
+    /// The cut is made `keep` levels down. When the walk meets a cause
+    /// that a clone shares, or one that is not an [`Error`], before
+    /// that, the cut is made there: such a cause cannot be changed.
+    fn trim_causes(&mut self, keep: u32) {
+        let before = self.0.cause_depth;
+        // How far down the chain can be changed.
+        let mut reach = 0u32;
+        let mut level: &mut Error = self;
+        while reach < keep {
+            match level.own_cause_mut() {
+                Some(next) => {
+                    level = next;
+                    reach = reach.saturating_add(1);
+                }
+                None => break,
+            }
+        }
+        // Walk again: every level above the cut gets its new depth and
+        // the count of what went from below it. Then cut below the last.
+        let cut = before.saturating_sub(reach);
+        let mut level: &mut Error = self;
+        let mut below = reach;
+        while below > 0 {
+            level.0.cause_depth = below;
+            level.0.causes_dropped = level.0.causes_dropped.saturating_add(cut);
+            let Some(next) = level.own_cause_mut() else {
+                // The first walk came this far, so this one does too.
+                return;
+            };
+            level = next;
+            below = below.saturating_sub(1);
+        }
+        level.0.source = None;
+        level.0.source_is_message = false;
+        level.0.cause_depth = 0;
+        level.0.causes_dropped = level.0.causes_dropped.saturating_add(cut);
+    }
+
+    /// Writes the one-line text: the frames, outermost first, then the
+    /// message, joined by `": "`, then the count of dropped frames.
+    /// With a form each piece is escaped; without one it is written as
+    /// stored, for a writer that escapes by itself.
+    pub(crate) fn write_line(&self, out: &mut dyn fmt::Write, form: Option<Form>) -> fmt::Result {
+        let piece = |mut out: &mut dyn fmt::Write, text: &str| match form {
+            Some(form) => write_escaped(&mut out, text, form),
+            None => out.write_str(text),
+        };
+        let mut first = true;
+        for frame in self.contexts() {
+            if !first {
+                out.write_str(": ")?;
+            }
+            piece(out, frame)?;
+            first = false;
+        }
+        if !self.0.message.is_empty() {
+            if !first {
+                out.write_str(": ")?;
+            }
+            piece(out, &self.0.message)?;
+        }
+        if self.0.context_dropped > 0 {
+            write!(out, " ({} more)", self.0.context_dropped)?;
+        }
+        Ok(())
     }
 
     /// Sets a small typed attribute, such as a position or a length.
@@ -542,24 +752,7 @@ impl Error {
 /// printed; use `{:?}` or [`Error::report`] for that.
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut first = true;
-        for frame in self.contexts() {
-            if !first {
-                f.write_str(": ")?;
-            }
-            write_plain_escaped(f, frame)?;
-            first = false;
-        }
-        if !self.0.message.is_empty() {
-            if !first {
-                f.write_str(": ")?;
-            }
-            write_plain_escaped(f, &self.0.message)?;
-        }
-        if self.0.context_dropped > 0 {
-            write!(f, " ({} more)", self.0.context_dropped)?;
-        }
-        Ok(())
+        self.write_line(f, Some(Form::Plain))
     }
 }
 
@@ -652,6 +845,159 @@ mod tests {
             error = error.context("frame");
         }
         assert_eq!(error.0.context_dropped, u32::MAX);
+    }
+
+    /// A chain of `depth` errors below one, built without `with_source`,
+    /// so that the depth cap does not come into it.
+    fn raw_chain(depth: usize) -> Error {
+        let mut error = Error::new(ErrorKind::Other, "a.b", "root");
+        for _ in 0..depth {
+            let mut next = Error::new(ErrorKind::Other, "a.b", "level");
+            next.0.source = Some(Arc::new(error));
+            error = next;
+        }
+        error
+    }
+
+    /// Runs `work` on a thread with a stack of 128 KiB.
+    fn on_a_small_stack(work: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(work)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_chain_of_a_million_is_dropped_without_recursion() {
+        // Finding B4 of the wave 1 review. With the recursive drop this
+        // overflows the stack and the test run is killed.
+        on_a_small_stack(|| {
+            let error = raw_chain(1_000_000);
+            assert_eq!(error.chain().count(), 33);
+            assert_eq!(error.to_string(), "level");
+            assert!(error.find_source::<std::io::Error>().is_none());
+            assert_eq!(format!("{error:?}").lines().count(), 33);
+            let copy = error.clone();
+            drop(error);
+            drop(copy);
+        });
+    }
+
+    #[test]
+    fn a_shared_chain_is_dropped_without_recursion_by_its_last_holder() {
+        on_a_small_stack(|| {
+            let error = raw_chain(300_000);
+            let first = error.clone();
+            let second = first.clone();
+            drop(error);
+            drop(first);
+            assert_eq!(second.chain().count(), 33);
+            drop(second);
+        });
+    }
+
+    #[test]
+    fn dropping_a_chain_drops_every_cause_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Debug)]
+        struct Counted;
+        impl fmt::Display for Counted {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("counted")
+            }
+        }
+        impl StdError for Counted {}
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let mut error = Error::new(ErrorKind::Other, "a.b", "root").with_source(Counted);
+        for _ in 0..10 {
+            error = Error::new(ErrorKind::Other, "a.b", "level").with_source(error);
+        }
+        let copy = error.clone();
+        drop(error);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 0);
+        drop(copy);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_depth_is_counted_and_capped() {
+        let foreign = Error::new(ErrorKind::Other, "a.b", "m").with_source(std::fmt::Error);
+        assert_eq!(foreign.0.cause_depth, 1);
+        let mut error = Error::new(ErrorKind::Other, "a.b", "root");
+        assert_eq!(error.0.cause_depth, 0);
+        for round in 1..=MAX_CAUSE_DEPTH {
+            error = Error::new(ErrorKind::Other, "a.b", "level").with_source(error);
+            assert_eq!(error.0.cause_depth, round);
+            assert_eq!(error.0.causes_dropped, 0);
+        }
+        // One more: the chain is cut to 512 below the cause, 513 below
+        // the new error, and 512 causes are counted as dropped.
+        error = Error::new(ErrorKind::Other, "a.b", "top").with_source(error);
+        assert_eq!(error.0.cause_depth, CAUSE_DEPTH_AFTER_CUT + 1);
+        assert_eq!(
+            error.0.causes_dropped,
+            MAX_CAUSE_DEPTH - CAUSE_DEPTH_AFTER_CUT
+        );
+        let mut real = 0u32;
+        let mut cause = StdError::source(&error);
+        while let Some(current) = cause {
+            real += 1;
+            let own = current.downcast_ref::<Error>().unwrap();
+            assert_eq!(own.0.cause_depth, error.0.cause_depth - real);
+            cause = current.source();
+        }
+        assert_eq!(real, CAUSE_DEPTH_AFTER_CUT + 1);
+        // Every cause that stayed knows how many went from below it.
+        let mut cause = StdError::source(&error);
+        while let Some(current) = cause {
+            let own = current.downcast_ref::<Error>().unwrap();
+            assert_eq!(
+                own.0.causes_dropped,
+                MAX_CAUSE_DEPTH - CAUSE_DEPTH_AFTER_CUT
+            );
+            cause = current.source();
+        }
+        // A new cause replaces the count with its own.
+        let error = error.with_source(std::fmt::Error);
+        assert_eq!((error.0.cause_depth, error.0.causes_dropped), (1, 0));
+    }
+
+    #[test]
+    fn a_part_of_the_chain_that_a_clone_holds_is_cut_off_whole() {
+        // The cause 10 levels down is shared with a clone, so it cannot
+        // be changed; the cut is made above it.
+        let mut error = Error::new(ErrorKind::Other, "a.b", "root");
+        let mut held = None;
+        for round in 1..=MAX_CAUSE_DEPTH {
+            error = Error::new(ErrorKind::Other, "a.b", "level").with_source(error);
+            if round == MAX_CAUSE_DEPTH - 10 {
+                held = Some(error.clone());
+            }
+        }
+        let error = Error::new(ErrorKind::Other, "a.b", "top").with_source(error);
+        assert_eq!(error.0.cause_depth, 11);
+        assert_eq!(error.0.causes_dropped, MAX_CAUSE_DEPTH - 10);
+        assert_eq!(error.chain().count(), 12);
+        // The clone still has all of its own chain.
+        assert_eq!(held.unwrap().0.cause_depth, MAX_CAUSE_DEPTH - 10);
+    }
+
+    #[test]
+    fn the_dropped_cause_counter_saturates() {
+        let mut error = Error::new(ErrorKind::Other, "a.b", "root");
+        for _ in 0..MAX_CAUSE_DEPTH {
+            error = Error::new(ErrorKind::Other, "a.b", "level").with_source(error);
+        }
+        error.0.causes_dropped = u32::MAX - 3;
+        let error = Error::new(ErrorKind::Other, "a.b", "top").with_source(error);
+        assert_eq!(error.0.causes_dropped, u32::MAX);
     }
 
     #[test]

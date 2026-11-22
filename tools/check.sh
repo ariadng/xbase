@@ -48,6 +48,17 @@
 #   `crate ::`, `use crate as`, `super::` in a file that sits directly under
 #   src/ or is a `mod.rs`, `super::super`, `extern crate` and the crate's
 #   own name as a path.
+# - The rules above read lines. So that a line always is what it looks
+#   like, string_errors() reads library code token by token (strings, raw
+#   strings, character literals, `//` comments) and refuses a string
+#   literal that carries a comment-like or `#[cfg`-like line inside it, and
+#   every block comment.
+# - src/lib.rs is not skipped: it may hold only inner attributes, module
+#   declarations, `pub use` lines and the `VERSION` constant
+#   (lib_rs_errors), so no code can live there unseen by the layer rule.
+# - Cargo.toml is read against a list of the tables and keys it may hold
+#   (manifest_errors); everything else in it is refused, however it is
+#   spelled.
 
 set -u
 cd "$(dirname "$0")/.."
@@ -174,6 +185,9 @@ lint_allowances() {
                 }
                 if (depth > 0) return 1
                 if (emit) {
+                    # A macro variable inside the group could stand for
+                    # any lint (wave 1 review, evasion C13).
+                    if (index(group, "$")) printf "%s:macro-variable-in-a-lint-attribute\n", where
                     while (match(group, /clippy[[:space:]]*::[[:space:]]*[A-Za-z0-9_]+/)) {
                         lint = substr(group, RSTART, RLENGTH)
                         gsub(/[[:space:]]/, "", lint)
@@ -216,6 +230,166 @@ lint_allowances() {
         }
         END { flush() }
     '
+}
+
+# Prints "path:line: reason: text" for every place where the line-based
+# readers above could be told a wrong story by a string literal or a block
+# comment (wave 1 review, evasions C3 and C4):
+#
+# - a line that begins inside a string literal and starts like a `//`
+#   comment (library_code() would drop it, with the code that follows the
+#   closing quote on the same line);
+# - a line that begins inside a string literal and starts like a `#[cfg`
+#   attribute (a `#[cfg(test)]` there would end the library code for
+#   library_code());
+# - a block comment (`/* ... */`): no reader here understands one;
+# - a string literal that is still open where the test module starts, or
+#   at the end of the file.
+#
+# It reads library code only (up to the first real `#[cfg(test)]` line)
+# and knows the token forms of Rust that hold a double quote: "...",
+# b"...", c"...", r"...", r#"..."#, br#"..."#, cr#"..."#, and the
+# character literals '"' and '\"'. Bytes are read as bytes (LC_ALL=C), so
+# a character of several bytes cannot shift a position.
+string_errors() {
+    find src -name '*.rs' -print0 | sort -z | LC_ALL=C xargs -0 awk -v test_attr="$TEST_ATTR" '
+        function report(why) { printf "%s:%d: %s: %s\n", FILENAME, FNR, why, $0 }
+        function at_end() {
+            if (state != 0 && last_file != "") printf "%s: a string literal is still open where the library code ends\n", last_file
+        }
+        FNR == 1 { at_end(); state = 0; in_tests = 0; last_file = FILENAME }
+        in_tests { next }
+        state == 0 && $0 ~ test_attr { in_tests = 1; next }
+        {
+            line = $0
+            n = length(line)
+            if (state != 0) {
+                if (line ~ /^[[:space:]]*\/\//) report("a line inside a string literal starts like a comment")
+                if (line ~ /^[[:space:]]*#[[:space:]]*!?[[:space:]]*\[[[:space:]]*cfg/) report("a line inside a string literal starts like a `#[cfg` attribute")
+            }
+            i = 1
+            while (i <= n) {
+                c = substr(line, i, 1)
+                if (state == 1) {
+                    # In "...": a backslash takes the next byte with it.
+                    if (c == "\\") { i += 2; continue }
+                    if (c == "\"") state = 0
+                    i++
+                    continue
+                }
+                if (state == 2) {
+                    # In r#"..."#: only the quote with its hashes ends it.
+                    if (c == "\"" && substr(line, i + 1, hashes) == closing) { state = 0; i += 1 + hashes; continue }
+                    i++
+                    continue
+                }
+                if (c == "/") {
+                    d = substr(line, i + 1, 1)
+                    if (d == "/") break
+                    if (d == "*") { report("a block comment (write `//`; the rule checks cannot read `/* */`)"); break }
+                }
+                if (c == "\"") {
+                    # The hashes and the letters right before the quote
+                    # say whether this is a raw string.
+                    j = i - 1
+                    hashes = 0
+                    while (j >= 1 && substr(line, j, 1) == "#") { hashes++; j-- }
+                    e = j
+                    while (j >= 1 && substr(line, j, 1) ~ /[A-Za-z0-9_]/) j--
+                    prefix = substr(line, j + 1, e - j)
+                    if (prefix == "r" || prefix == "br" || prefix == "cr") {
+                        state = 2
+                        closing = ""
+                        for (k = 0; k < hashes; k++) closing = closing "#"
+                    } else {
+                        state = 1
+                    }
+                    i++
+                    continue
+                }
+                if (c == "\047") {
+                    d = substr(line, i + 1, 1)
+                    if (d == "\\") {
+                        # An escaped character literal: it ends at the
+                        # first quote after the escaped byte.
+                        j = i + 3
+                        while (j <= n && substr(line, j, 1) != "\047") j++
+                        i = j + 1
+                        continue
+                    }
+                    # A literal of one character (one ASCII byte, or two
+                    # to four bytes that are not ASCII); else a lifetime.
+                    for (len = 1; len <= 4; len++) if (substr(line, i + 1 + len, 1) == "\047") break
+                    if (len == 1 || (len <= 4 && substr(line, i + 1, len) !~ /[ -~]/)) { i += len + 2; continue }
+                }
+                i++
+            }
+        }
+        END { at_end() }
+    '
+}
+
+# Prints "line: reason: text" for every line of src/lib.rs that is not one
+# of the few things the crate root may hold (wave 1 review, evasion C15):
+# inner attributes (`#![...]`), `mod x;` and `pub mod x;`, `pub use ...;`
+# and the one `VERSION` constant. The layer rule cannot give lib.rs a
+# layer, so lib.rs may hold no code at all: no function, no inline module,
+# no macro call, no outer attribute (`#[path]`, `#[cfg]`, `#[macro_use]`).
+lib_rs_errors() {
+    awk '
+        function report(why) { printf "src/lib.rs:%d: %s: %s\n", NR, why, $0 }
+        /^[[:space:]]*\/\// { next }
+        /^[[:space:]]*$/ { next }
+        attr {
+            # Inside a `#![...]` that runs over several lines: only lint
+            # names, `not(test)`, `deny(` and closing brackets.
+            if ($0 ~ /\]/) { attr = 0; if ($0 !~ /^[[:space:]]*\)*\][[:space:]]*$/) report("text after the end of an attribute") }
+            else if ($0 !~ /^[[:space:]]*(not\(test\),|deny\(|clippy::[a-z_]+,?|\),?)[[:space:]]*$/) report("not a line of the lint block")
+            next
+        }
+        /^#!\[[^]]*\][[:space:]]*$/ { next }
+        /^#!\[cfg_attr\($/ { attr = 1; next }
+        /^(pub )?mod [a-z][a-z0-9_]*;[[:space:]]*$/ { next }
+        /^pub use [a-z][a-z0-9_]*::(\{[A-Za-z0-9_, ]+\}|[A-Za-z][A-Za-z0-9_]*);[[:space:]]*$/ { next }
+        /^pub const VERSION: &str = env!\("CARGO_PKG_VERSION"\);[[:space:]]*$/ { next }
+        { report("the crate root may hold only inner attributes, `mod`, `pub use` and `VERSION`") }
+        END { if (attr) print "src/lib.rs: an attribute is not closed" }
+    ' src/lib.rs
+}
+
+# Prints "line: reason: text" for every line of Cargo.toml that is not on
+# the list of what the manifest may hold (wave 1 review, evasions C1, C5
+# and C6). The older checks search the manifest for forbidden words; a
+# quoted key ("build"), a key with an escape ("bu\u0069ld") and a quoted
+# table name (["features"]) spell the same things without the words. So
+# this one works the other way round: a line is either
+#     [package]   or   [lib]
+#     <key on the list> = "<text without quote or backslash>"
+#     <key on the list> = true | false | ["...", "..."]
+# or it is refused. `path` is allowed in [lib] with the one value
+# "src/lib.rs": any other value would build a tree that no check reads.
+manifest_errors() {
+    awk '
+        function report(why) { printf "%d: %s: %s\n", NR, why, $0 }
+        {
+            line = $0
+            if (line ~ /\\/) { report("a backslash (escapes can spell a forbidden key)"); next }
+            sub(/[[:space:]]*#.*$/, "", line)
+            if (line ~ /^[[:space:]]*$/) next
+            if (line == "[package]") { table = "package"; next }
+            if (line == "[lib]") { table = "lib"; next }
+            if (line ~ /^[[:space:]]*\[/) { table = "?"; report("a table other than [package] and [lib]"); next }
+            if (!match(line, /^[a-z][a-z-]*[[:space:]]*=[[:space:]]*/)) { report("not a plain `key = value` line (a quoted, dotted or indented key is refused)"); next }
+            key = substr(line, 1, RLENGTH)
+            sub(/[[:space:]]*=[[:space:]]*$/, "", key)
+            value = substr(line, RLENGTH + 1)
+            if (value !~ /^"[^"]*"$/ && value !~ /^(true|false)$/ && value !~ /^\[("[^"]*"(,[[:space:]]*"[^"]*")*)?\]$/) { report("a value that is not one plain string, a boolean or a list of plain strings"); next }
+            if (table == "package" && key ~ /^(name|version|edition|rust-version|description|license|repository|homepage|documentation|readme|keywords|categories|authors|publish|exclude)$/) next
+            if (table == "lib" && key == "name") next
+            if (table == "lib" && key == "path") { if (value != "\"src/lib.rs\"") report("[lib] path must be \"src/lib.rs\""); next }
+            report("a key that is not on the list for its table")
+        }
+    ' Cargo.toml
 }
 
 # check_absent <description> <extended regex> [<regex of paths to exempt>]
@@ -266,7 +440,15 @@ if [ "$RUN_CARGO" -eq 1 ]; then
     }
     run "cargo build" cargo build --quiet
     run "cargo test" cargo test --quiet
-    RUSTDOCFLAGS="-D warnings" run "cargo doc (warnings denied)" cargo doc --quiet --no-deps
+    # The flag is handed over with `env`, not as an assignment in front of
+    # the shell function `run`: whether such an assignment reaches the
+    # programs a function starts differs between shells, and without the
+    # flag a rustdoc warning (a broken or redundant link) would pass. It
+    # also replaces a RUSTDOCFLAGS of the caller, so that this step is
+    # exactly `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`. A change of
+    # the flag makes cargo document the crate again, so a cached build
+    # cannot hide a warning either (tools/check-selftest.sh runs that case).
+    run "cargo doc (warnings denied)" env RUSTDOCFLAGS="-D warnings" cargo doc --quiet --no-deps
     if cargo clippy --version >/dev/null 2>&1; then
         run "cargo clippy --all-targets (warnings denied)" cargo clippy --quiet --all-targets -- -D warnings
     else
@@ -286,13 +468,22 @@ if [ "$RUN_CARGO" -eq 1 ]; then
         not_run "rust-$MSRV" "the build and the tests on the oldest supported compiler"
     fi
 
-    echo "== other targets (type check only; nothing is run there) =="
+    echo "== other targets (type check and lints only; nothing is run there) =="
+    # Clippy runs for each target too (wave 1 review, evasion C14): code
+    # behind `#[cfg(windows)]` or `#[cfg(not(unix))]` is not compiled for
+    # the host, so the host run of clippy never sees it, and the no-panic
+    # lints (indexing, arithmetic, casts) would not be asked there.
     installed_targets=$(rustup target list --installed 2>/dev/null || true)
+    have_clippy=0
+    cargo clippy --version >/dev/null 2>&1 && have_clippy=1
     for target in $OTHER_TARGETS; do
         if printf '%s\n' "$installed_targets" | grep -q -x -- "$target"; then
             run "cargo check --target $target (type check only)" cargo check --quiet --target "$target"
+            if [ "$have_clippy" -eq 1 ]; then
+                run "cargo clippy --target $target (warnings denied)" cargo clippy --quiet --target "$target" -- -D warnings
+            fi
         else
-            not_run "target-$target" "the type check for $target"
+            not_run "target-$target" "the type check and the lints for $target"
         fi
     done
 else
@@ -334,6 +525,29 @@ if [ -z "$config_files" ]; then
     pass "no cargo, clippy, rustfmt or toolchain configuration file changes what the checks mean"
 else
     fail "configuration file(s) that can change lints, formatting or the compiler:$config_files"
+fi
+
+# The manifest against the list of what it may hold, and the files that
+# cargo would build without being told (wave 1 review, C1, C5, C6).
+manifest_list_errors=$(manifest_errors)
+if [ -z "$manifest_list_errors" ]; then
+    pass "Cargo.toml holds only [package] and [lib] with the keys on the list (no quoted key, no escape, [lib] path is src/lib.rs)"
+else
+    fail "Cargo.toml holds a line that is not on the list of allowed tables and keys"
+    show "$manifest_list_errors"
+fi
+# Every Rust file is in src/, tests/ or tools/. Anything else is either a
+# target cargo finds by itself (examples/, benches/, a second source tree
+# named by a `path` key or a `#[path]` attribute) or a file no check reads.
+stray_rust=$(find . -name '*.rs' -not -path './src/*' -not -path './tests/*' -not -path './tools/*' -not -path './target/*' -not -path './.git/*' | sort)
+auto_targets=""
+for f in src/main.rs src/bin; do [ -e "$f" ] && auto_targets="$auto_targets $f"; done
+if [ -z "$stray_rust" ] && [ -z "$auto_targets" ]; then
+    pass "no Rust file outside src/, tests/ and tools/, and no binary target"
+else
+    fail "Rust file(s) outside src/, tests/ and tools/, or a binary target (code that no check reads)"
+    [ -n "$stray_rust" ] && show "$stray_rust"
+    [ -n "$auto_targets" ] && show "$auto_targets"
 fi
 
 echo "== licence header =="
@@ -443,6 +657,47 @@ else
     fi
 fi
 
+echo "== ways around the rules (wave 1 review, C1 to C15) =="
+# Each check here closes one way that was found to slip code past the
+# checks above. tools/check-selftest.sh holds a case for every one.
+string_problems=$(string_errors)
+if [ -z "$string_problems" ]; then
+    pass "no string literal hides a comment-like or cfg-like line, and no block comment"
+else
+    fail "string literals and block comments: a line the rule checks would misread"
+    show "$string_problems"
+fi
+lib_rs_problems=$(lib_rs_errors)
+if [ -z "$lib_rs_problems" ]; then
+    pass "src/lib.rs holds only attributes, module declarations, re-exports and VERSION"
+else
+    fail "src/lib.rs holds code (the crate root has no layer, so nothing may live there)"
+    show "$lib_rs_problems"
+fi
+check_absent "no #[path] attribute (a module from a file that no check reads)" '#[[:space:]]*!?[[:space:]]*\[[^]]*\bpath\b|\bpath[[:space:]]*=[[:space:]]*"'
+check_absent "no option_env!" '\boption_env\b'
+check_absent "no stdin (a hidden input)" '\b[Ss]tdin\b'
+check_absent "no Path, PathBuf or file-system probe outside random/os_unix.rs" '\b(Path|PathBuf|exists|try_exists|metadata|symlink_metadata|read_dir|read_link|canonicalize|is_file|is_dir|is_symlink)\b' '^src/random/os_unix\.rs:'
+check_absent "UNIX_EPOCH and elapsed only in util/clock.rs, util/civil.rs and log/" '\bUNIX_EPOCH\b|\belapsed\b' '^src/(util/clock\.rs|util/civil\.rs|log/[a-z_]+\.rs):'
+check_absent "no HashMap, HashSet or BuildHasher (their hasher is seeded with random numbers)" '\b(HashMap|HashSet|BuildHasher|BuildHasherDefault|hasher|build_hasher)\b'
+check_absent "no park, wait_timeout, yield_now or handle_alloc_error (a sleep or an abort by another name)" '\b(park|park_timeout|park_timeout_ms|wait_timeout|wait_timeout_ms|wait_timeout_while|yield_now|handle_alloc_error)\b'
+# An attribute put together by a macro: `#[$attr]`, `# $attr`, a `#` at
+# the end of a line, or a macro variable on a line that names a lint
+# level. (A variable inside a group that runs over several lines is found
+# by lint_allowances, as macro-variable-in-a-lint-attribute.)
+check_absent "no attribute built from macro variables" '#[[:space:]]*!?[[:space:]]*(\[[[:space:]]*)?\$|#[[:space:]]*!?[[:space:]]*$|\$.*\b(allow|expect|warn|deny|forbid|cfg_attr)[[:space:]]*\(|\b(allow|expect|warn|deny|forbid|cfg_attr)[[:space:]]*\(.*\$'
+# Conditional code: clippy runs for the host and for the three other
+# targets, so every `#[cfg(...)]` must be true on one of them. The known
+# conditions are listed; a new one is a reviewed addition to this list
+# (and, if no checked target makes it true, a new target for clippy).
+cfg_hits=$(printf '%s\n' "$LIB" | grep -E '(^|[^A-Za-z0-9_])cfg(_attr)?[[:space:]]*\(' | grep -v -E '^[^:]*:[0-9]+:[[:space:]]*#\[cfg\((unix|not\(unix\)|any\(not\(unix\), test\)|all\(target_family = "wasm", target_os = "unknown"\)|not\(all\(target_family = "wasm", target_os = "unknown"\)\))\)\][[:space:]]*$' | grep -v -E '^src/lib\.rs:[0-9]+:#!\[cfg_attr\($' || true)
+if [ -z "$cfg_hits" ]; then
+    pass "every #[cfg] is one of the known conditions, each true on a target that clippy checks"
+else
+    fail "a #[cfg] condition that is not on the list (code that clippy may never see)"
+    show "$cfg_hits"
+fi
+
 echo "== lint allowances =="
 # Every allow/expect of a clippy lint must be listed in tools/clippy-allow.txt
 # as "<path> <lint> <count>". The list is short on purpose: a new entry is a
@@ -506,7 +761,7 @@ echo "== layering (PLAN.md 5.1) =="
 #
 # The layer numbers below: error, limits, util 0; ct, padding 1; secret 2;
 # hex, base64, base32 3; random, log 4; uuid 5; ulid 6. lib.rs is the root
-# and is not checked.
+# and has no layer; lib_rs_errors (above) makes sure it holds no code.
 layer_errors=$(printf '%s\n' "$RAW_LIB" | awk '
     function layer_of(name) {
         if (name == "error" || name == "limits" || name == "util") return 0

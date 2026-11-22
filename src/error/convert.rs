@@ -19,8 +19,19 @@
 //! | `std::collections::TryReserveError` | `std.alloc` | `OutOfMemory` |
 //!
 //! The message is the text of the std error, and the std error is kept as
-//! the cause. One exception: a `FromUtf8Error` owns the bad bytes, which
-//! could be a secret, so only its inner `Utf8Error` is kept.
+//! the cause, for `source()`, [`Error::chain`] and
+//! [`Error::find_source`]. One exception: a `FromUtf8Error` owns the bad
+//! bytes, which could be a secret, so only its inner `Utf8Error` is kept.
+//!
+//! Because the message already is the text of the cause, the report
+//! (`{:?}`) and the log sinks print that text once: they leave out the
+//! cause line that would repeat it.
+//!
+//! An `io::Error` can carry a payload of any type
+//! (`io::Error::other(x)`). When the `Display` of that payload returns
+//! an error, the conversion does not panic: the message is what was
+//! written, then `<display failed>`. The text taken from a std error is
+//! cut at 8 192 bytes, with `…<cut>` after it.
 //!
 //! `io::ErrorKind` maps like this: `NotFound`, `PermissionDenied`,
 //! `AlreadyExists`, `OutOfMemory` and `Unsupported` keep their names;
@@ -29,6 +40,7 @@
 
 use std::error::Error as StdError;
 
+use super::report::foreign_text;
 use super::{Error, ErrorKind, codes};
 
 /// The message is the text of `error`; `error` becomes the cause.
@@ -36,7 +48,10 @@ fn from_std<E>(kind: ErrorKind, code: &'static str, error: E) -> Error
 where
     E: StdError + Send + Sync + 'static,
 {
-    Error::new(kind, code, error.to_string()).with_source(error)
+    // Not `to_string()`: that panics when a `Display` returns an error,
+    // and the payload of an `io::Error` can be any type.
+    let message = foreign_text(&error);
+    Error::new(kind, code, message).with_source_as_message(error)
 }
 
 impl From<std::io::Error> for Error {

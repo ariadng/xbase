@@ -356,28 +356,95 @@ fn separators_in_a_key_read_as_one() {
 }
 
 #[test]
-fn harmless_keys_are_shown() {
+fn camel_case_and_joined_keys_are_hidden() {
+    // G69 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // Finding B11 of the wave 1 review: `privateKey` was shown.
     for key in [
-        "user",
-        "id",
-        "name",
-        "pass",
-        "word",
-        "tok",
-        "key",
-        "api",
-        "auth",
-        "cook",
-        "sess",
-        "",
-        "_",
-        "note",
+        "privateKey",
+        "PrivateKey",
+        "PRIVATEKEY",
+        "privatekey",
+        "private.key",
+        "private-key",
+        "private_key",
+        "userPrivateKeyPem",
+        "apiKey",
+        "ApiKey",
+        "X-Api-Key",
+        "xApiKey",
+        "api__key",
+        "sessionId",
+        "refreshToken",
+        "setCookie",
+        "clientSecret",
+        "userPassword",
         "pass_word",
         "to_ken",
         "p.a.s.s.w.o.r.d",
-        "api__key",
-        "secre",
-        "ecret",
+    ] {
+        assert!(is_hidden(DEFAULT, key), "{key:?}");
+    }
+    // With the list turned off they are shown.
+    let off = Setup {
+        defaults_off: true,
+        words: &[],
+    };
+    assert!(!is_hidden(off, "privateKey"));
+    // A word that is added is folded the same way.
+    let setup = Setup {
+        defaults_off: true,
+        words: &["card_number"],
+    };
+    for key in ["cardNumber", "card-number", "CARD NUMBER", "cardnumber"] {
+        assert!(is_hidden(setup, key), "{key:?}");
+    }
+    // A word made only of separators hides nothing.
+    let setup = Setup {
+        defaults_off: true,
+        words: &["_", "-", ". _", ""],
+    };
+    for key in ["_", "a_b", "", "user"] {
+        assert!(!is_hidden(setup, key), "{key:?}");
+    }
+}
+
+#[test]
+fn what_the_default_words_do_not_hide_is_pinned() {
+    // G69 (a new item; see docs/review/wave1-fixes-errors-logging.md)
+    // Missing test 9 of the wave 1 review. These keys are shown; the
+    // documents of the sinks list them, so that nobody takes the word
+    // list for more than it is. A change here is a change there.
+    for key in [
+        "pwd",
+        "pass",
+        "auth",
+        "bearer",
+        "key",
+        "access_key",
+        "accessKey",
+        "jwt",
+        "signature",
+        "otp",
+        "pin",
+        "cvv",
+        "card_number",
+        "dsn",
+        "database_url",
+        // Look-alikes: a zero-width space inside the word, full-width
+        // letters, a Cyrillic letter in place of a Latin one.
+        "pass\u{200b}word",
+        "ｐａｓｓｗｏｒｄ",
+        "p\u{430}ssword",
+    ] {
+        assert!(!is_hidden(DEFAULT, key), "{key:?}");
+    }
+}
+
+#[test]
+fn harmless_keys_are_shown() {
+    for key in [
+        "user", "id", "name", "pass", "word", "tok", "key", "api", "auth", "cook", "sess", "", "_",
+        "note", "secre", "ecret",
     ] {
         assert!(!is_hidden(DEFAULT, key), "{key:?}");
     }
@@ -492,8 +559,12 @@ fn words_can_be_added_to_the_list() {
     assert!(is_hidden(setup, "password"));
     assert!(is_hidden(setup, "session_id"));
     // Other keys are shown.
-    assert!(!is_hidden(setup, "ss_n"));
+    assert!(!is_hidden(setup, "s_n"));
     assert!(!is_hidden(setup, "user"));
+    // The separators are taken out before the compare, so this is the
+    // word too (finding B11 of the wave 1 review).
+    assert!(is_hidden(setup, "ss_n"));
+    assert!(is_hidden(setup, "userSsn"));
     // Without the word, `ssn` is shown.
     assert!(!is_hidden(DEFAULT, "ssn"));
 }

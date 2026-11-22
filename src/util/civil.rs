@@ -295,6 +295,48 @@ mod tests {
     }
 
     #[test]
+    fn every_day_of_the_years_0_to_9999_matches_a_slow_counter() {
+        // G47, widened (missing test 14 of the wave 1 review): the
+        // whole range a line can show, 3 652 425 days, each as the date
+        // and as the text of its first and of its last millisecond.
+        let mut date = (0i64, 1u8, 1u8);
+        let mut days = days_to_year(0);
+        assert_eq!(days, -719_528);
+        let mut expected = *b"0000-01-01T00:00:00.000Z";
+        while date.0 < 10_000 {
+            assert_eq!(civil_from_days(days), date, "day {days}");
+            let (year, month, day) = date;
+            let digits = [
+                year / 1_000 % 10,
+                year / 100 % 10,
+                year / 10 % 10,
+                year % 10,
+                i64::from(month / 10),
+                i64::from(month % 10),
+                i64::from(day / 10),
+                i64::from(day % 10),
+            ];
+            for (place, digit) in [0usize, 1, 2, 3, 5, 6, 8, 9].into_iter().zip(digits) {
+                expected[place] = b'0' + u8::try_from(digit).unwrap();
+            }
+            let seconds = i128::from(days) * 86_400;
+            expected[11..23].copy_from_slice(b"00:00:00.000");
+            assert_eq!(rfc3339_from_unix(seconds, 0), expected, "day {days}");
+            expected[11..23].copy_from_slice(b"23:59:59.999");
+            assert_eq!(
+                rfc3339_from_unix(seconds + 86_399, 999),
+                expected,
+                "day {days}"
+            );
+            date = next_day(date);
+            days += 1;
+        }
+        assert_eq!(date, (10_000, 1, 1));
+        assert_eq!(days, days_to_year(10_000));
+        assert_eq!(days - days_to_year(0), 3_652_425);
+    }
+
+    #[test]
     fn every_400_year_border() {
         // G47
         let mut year = 0i64;

@@ -8,9 +8,18 @@
 //! `log!` takes the level before the message. The message is any value
 //! that prints with `{}`. The target, the message and the values are
 //! only evaluated when the level is enabled. Every path starts with
-//! `$crate` or `::core`, so the macros work in any module, whatever
-//! names it has of its own. The one local name of the expansion is
-//! `__xbase_log_level`.
+//! `$crate` or `::core` (the text type is `::core::primitive::str`), so
+//! the macros work in any module, whatever names it has of its own:
+//! types named `str`, `String`, `Option` or `Result`, macros named
+//! `format_args` or `module_path`, modules named `core` or `std`. The
+//! one local name of the expansion is `__xbase_log_level`.
+//!
+//! The expressions of a call (the level, the target, the message, the
+//! values) and the `to_value` of each value run in the code of the
+//! caller, before the record is handed over. A panic in one of them is
+//! a panic of the caller, like in any other expression. What runs
+//! later, inside the log call (the `Display` of the message and of the
+//! values, the sink), is caught.
 
 /// Logs a record at the level given as the first argument.
 ///
@@ -55,7 +64,7 @@ macro_rules! log {
         if $crate::log::__enabled(__xbase_log_level) {
             $crate::log::__log(
                 __xbase_log_level,
-                ::core::convert::AsRef::<str>::as_ref(&$target),
+                ::core::convert::AsRef::<::core::primitive::str>::as_ref(&$target),
                 &$message,
                 &[$($crate::log::Field::new(
                     $crate::log::__key(::core::stringify!($key)),

@@ -10,15 +10,26 @@
 //! a plain `String` under a telling name.
 //!
 //! The rule: a key is folded, and its value is hidden when the folded key
-//! **contains** one of the words. Folding is: lower case, and `-`, `.` and
-//! the space read as `_`. So `Password`, `user_password`, `X-Api-Key`,
-//! `api.key` and `Set-Cookie` are all hidden. Matching by "contains"
-//! hides too much now and then (`token_count`); too much is the safe
-//! side.
+//! **contains** one of the words, folded the same way. Folding is: lower
+//! case, and every `_`, `-`, `.` and space taken out. So `password`,
+//! `Password`, `user_password`, `X-Api-Key`, `api.key`, `apiKey`,
+//! `ApiKey`, `privateKey`, `private.key` and `Set-Cookie` are all hidden:
+//! snake case, camel case and joined forms fold to the same text.
+//! Matching by "contains" on the folded key hides too much now and then
+//! (`token_count`, and also `pass_word` or `to.ken`); too much is the
+//! safe side.
+//!
+//! What the default words do **not** hide, for the record: `pwd`,
+//! `pass`, `auth`, `bearer`, `key`, `access_key`, `jwt`, `signature`,
+//! `otp`, `pin`, `cvv`, `card_number`, `dsn`, `database_url`, and a key
+//! spelled with look-alike letters or with an invisible character inside
+//! a word. Add words with `redact_keys`, or keep the value in a
+//! `Secret`.
 //!
 //! The whole key is looked at, also the part past the 64 bytes a line
 //! shows, and no memory is allocated for it. The message of a record is
-//! never scanned: only keys decide.
+//! never scanned, and neither is the text that a `Display` or `Debug`
+//! value writes: only keys decide.
 
 /// A field whose folded key contains one of these words is written as
 /// `[redacted]`, unless the default list is turned off.
@@ -56,8 +67,9 @@ impl Redact {
 
     /// True when the value of a field with this key must be hidden.
     ///
-    /// An added word that is empty hides nothing: it would otherwise
-    /// hide every field of every record.
+    /// An added word that is empty, or made only of the separators that
+    /// folding takes out, hides nothing: it would otherwise hide every
+    /// field of every record.
     pub(crate) fn hides(&self, key: &str) -> bool {
         if self.use_defaults
             && DEFAULT_REDACTED_WORDS
@@ -73,18 +85,17 @@ impl Redact {
 }
 
 /// One character as the matching sees it: lower case (which can be more
-/// than one character), with the usual word separators read as `_`.
+/// than one character), and nothing at all for the usual word
+/// separators.
 fn fold(c: char) -> impl Iterator<Item = char> {
-    c.to_lowercase().map(|lower| match lower {
-        '-' | '.' | ' ' => '_',
-        other => other,
-    })
+    c.to_lowercase()
+        .filter(|lower| !matches!(lower, '_' | '-' | '.' | ' '))
 }
 
 /// True when the folded `key` contains the folded `word`. Nothing is
 /// allocated, however long the key is.
 fn folded_contains(key: &str, word: &str) -> bool {
-    if word.is_empty() {
+    if word.chars().flat_map(fold).next().is_none() {
         return false;
     }
     for (index, first) in key.char_indices() {
@@ -156,7 +167,7 @@ mod tests {
     fn harmless_keys_are_shown() {
         let redact = Redact::new();
         for key in [
-            "", "_", "user", "id", "pass", "word", "tok", "key", "api", "é", "sess ion",
+            "", "_", "user", "id", "pass", "word", "tok", "key", "api", "é", "sess",
         ] {
             assert!(!redact.hides(key), "{key:?}");
         }
@@ -172,6 +183,17 @@ mod tests {
             "Private-Key",
             "PRIVATE KEY",
             "private.key",
+            // Finding B11 of the wave 1 review: camel case and joined forms.
+            "privateKey",
+            "PrivateKey",
+            "privatekey",
+            "apiKey",
+            "ApiKey",
+            "API-KEY",
+            "sess ion",
+            "pass_word",
+            "setCookie",
+            "refreshToken",
         ] {
             assert!(redact.hides(key), "{key:?}");
         }
@@ -194,7 +216,7 @@ mod tests {
 
     #[test]
     fn an_empty_word_hides_nothing() {
-        let mut redact = with_words(&[""]);
+        let mut redact = with_words(&["", "_", "-. _"]);
         redact.use_defaults = false;
         assert!(!redact.hides(""));
         assert!(!redact.hides("anything"));

@@ -299,10 +299,11 @@ fn every_listed_type_is_a_value() {
     assert!(matches!(u32::MAX.to_value(), Value::U64(4_294_967_295)));
     assert!(matches!(u64::MAX.to_value(), Value::U64(u64::MAX)));
     assert!(matches!(usize::MAX.to_value(), Value::U64(n) if n == usize::MAX as u64));
-    assert!(matches!(1.5f32.to_value(), Value::F64(x) if x == 1.5));
+    // An `f32` stays an `f32` (finding B7 of the wave 1 review).
+    assert!(matches!(1.5f32.to_value(), Value::F32(x) if x == 1.5));
     assert!(matches!(f64::MAX.to_value(), Value::F64(x) if x == f64::MAX));
-    assert!(matches!(f32::NAN.to_value(), Value::F64(x) if x.is_nan()));
-    assert!(matches!(f32::NEG_INFINITY.to_value(), Value::F64(x) if x == f64::NEG_INFINITY));
+    assert!(matches!(f32::NAN.to_value(), Value::F32(x) if x.is_nan()));
+    assert!(matches!(f32::NEG_INFINITY.to_value(), Value::F32(x) if x == f32::NEG_INFINITY));
     assert!(matches!((-0.0f64).to_value(), Value::F64(x) if x == 0.0 && x.is_sign_negative()));
     assert!(matches!('é'.to_value(), Value::Display(c) if c.to_string() == "é"));
     assert!(matches!("text".to_value(), Value::Str("text")));

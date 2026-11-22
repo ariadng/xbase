@@ -28,6 +28,17 @@ use super::value::Field;
 /// sees either. A log call made from inside `write` is dropped, so a
 /// sink cannot call itself for ever.
 ///
+/// The same holds for what a sink hands back and for the sink itself:
+/// the error that `write` or `flush` returns is dropped inside the
+/// caught region (its cause may be of a type whose `Drop` panics), and
+/// so is the sink when xbase lets go of the last handle to a logger
+/// (after [`init`](super::init) replaced it, at the end of a
+/// [`scoped`](super::scoped) logger). A panic there is counted in
+/// `sink_panics`. A [`Logger`] that *you* hold or get back (from
+/// [`set_logger`](super::set_logger) or
+/// [`clear_logger`](super::clear_logger)) is yours: when you drop the
+/// last handle, the sink is dropped in your code.
+///
 /// # Examples
 ///
 /// ```
@@ -359,8 +370,10 @@ impl Logger {
             drop(self);
             Ok(())
         });
-        // When the guard did not run the work, this thread is inside
-        // another guarded call, which catches what the drop may do.
+        // When this thread is already inside a guarded call, the work
+        // is not run; the guard then drops it, and the handle with it,
+        // behind a catch of its own, and says `SinkPanic` when that
+        // drop panicked.
         if outcome == Outcome::SinkPanic {
             global::count(outcome);
         }
