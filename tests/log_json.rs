@@ -545,6 +545,28 @@ fn keys_are_kept_escaped_and_cut() {
         fields_of(&[Field::new(&controls, v())]),
         format!("\"{}\":1", "\\u0001".repeat(64))
     );
+    // The exact length, at the cap and around it, and for a key that
+    // is renamed: the number is inside the 64 bytes. (The edge-case
+    // audit found that a cap of 65 on a renamed key passed this test.)
+    for length in [63usize, 64, 65, 100] {
+        let key = "k".repeat(length);
+        let rest = fields_of(&[Field::new(&key, v()), Field::new(&key, v())]);
+        let (first, second) = rest.split_once(',').unwrap();
+        let first = first
+            .strip_suffix("\":1")
+            .unwrap()
+            .strip_prefix('"')
+            .unwrap();
+        let second = second
+            .strip_suffix("\":1")
+            .unwrap()
+            .strip_prefix('"')
+            .unwrap();
+        assert_eq!(first.len(), length.min(64), "{length}");
+        assert_eq!(first, "k".repeat(length.min(64)));
+        assert_eq!(second.len(), (length + 2).min(64), "{length}");
+        assert_eq!(second, format!("{}_2", "k".repeat(length.min(62))));
+    }
 }
 
 #[test]

@@ -699,6 +699,33 @@ fn the_common_value_types_are_accepted() {
         "INFO t m flag=true letter=<x> text='str' owned='owned' borrowed='owned' none=null \
          nothing=null some=5 some_text='y' single=1.5 size=7"
     );
+    // The sink above writes `null` itself. What the built-in sinks
+    // write for `None`, word for word: `null` in both. (The edge-case
+    // audit found that `nil` passed this test.)
+    {
+        use xbase::log::{Field, Level, Logger, MemorySink, ToValue};
+        let fields = [
+            Field::new("none", none.to_value()),
+            Field::new("nothing", None::<u8>.to_value()),
+            Field::new("some", Some(5u8).to_value()),
+            Field::new("some_text", Some("y").to_value()),
+        ];
+        let text = MemorySink::text();
+        Logger::new(text.clone()).log(Level::Info, "t", &"m", &fields);
+        assert_eq!(
+            text.lines(),
+            ["INFO  t \"m\" none=null nothing=null some=5 some_text=y"]
+        );
+        let json = MemorySink::json();
+        Logger::new(json.clone()).log(Level::Info, "t", &"m", &fields);
+        assert_eq!(
+            json.lines(),
+            [
+                "{\"level\":\"info\",\"target\":\"t\",\"msg\":\"m\",\"none\":null,\
+              \"nothing\":null,\"some\":5,\"some_text\":\"y\"}"
+            ]
+        );
+    }
 
     xbase::info!(
         target: "t",

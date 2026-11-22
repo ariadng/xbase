@@ -741,10 +741,19 @@ fn white_space_is_skipped_by_name() {
     expect_bad_char(bare.decode("MZXW\u{2028}"), 4);
     expect_bad_char(bare.decode(" \x0b M"), 1);
     expect_bad_char(bare.decode("\u{a0}"), 0);
+    // At every place of a text, with the code and the position. (The
+    // edge-case audit found only `is_err()` here.) The text has ten
+    // symbols and six `=`. A character put in before the padding is
+    // the first bad one. Put in after the first `=`, it makes that `=`
+    // a character in the middle of the text, and such a `=` is the
+    // first bad one, at position 10.
     for other in ["\x0b", "\x0c", "\u{a0}", "\u{2028}", "\0", "\u{85}"] {
         for at in 0..=text.len() {
             let one = format!("{}{other}{}", &text[..at], &text[at..]);
-            assert!(spaced.decode(&one).is_err(), "{one:?}");
+            expect_bad_char(spaced.decode(&one), at.min(10) as u64);
+            // The same with real white space around it.
+            let one = format!(" {}{other}\n{}", &text[..at], &text[at..]);
+            expect_bad_char(spaced.decode(&one), at.min(10) as u64 + 1);
         }
     }
 

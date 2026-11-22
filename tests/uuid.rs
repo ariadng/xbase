@@ -653,8 +653,14 @@ fn text_that_is_not_ascii() {
     assert!(Uuid::parse_lenient(wide).is_err());
     let wide_36 = "０１７ｆ２２ｅ２７９ｂ０";
     assert_eq!(wide_36.len(), 36);
-    assert!(Uuid::parse(wide_36).is_err());
-    assert!(Uuid::parse_lenient(wide_36).is_err());
+    // 36 bytes, so the length is right; the four hyphen places hold
+    // parts of wide characters, and the hyphen rule comes before the
+    // digit rule (U39): `invalid_format`, not the `invalid_char` the
+    // catalogue names for U23. (The edge-case audit found only
+    // `is_err()` here.)
+    assert_format(&strict_error(wide_36.as_bytes()));
+    assert_format(&error_of(Uuid::parse_lenient(wide_36)));
+    assert_format(&error_of(wide_36.parse::<Uuid>()));
     let wide_32 = format!("０{}", &id(V7).to_simple()[3..]);
     assert_eq!(wide_32.len(), 32);
     assert_char(&error_of(Uuid::parse_lenient(&wide_32)), 0);
@@ -825,6 +831,46 @@ fn parse_bytes_with_invalid_utf8() {
     )));
     // And valid text is read as by `parse`.
     assert_eq!(Uuid::parse_bytes(V7.as_bytes()).unwrap(), id(V7));
+    // As by `parse`, and not as by `parse_lenient`: the three other
+    // forms are refused for their length. (The edge-case audit found
+    // that this test passed when `parse_bytes` read them.)
+    parse_bytes_refuses_the_lenient_forms();
+}
+
+#[test]
+fn parse_bytes_refuses_the_lenient_forms() {
+    // U52 (a new item; see docs/plan/catalogue-additions.md. The
+    // edge-case audit proposed it as "U46", a number the wave 2 fix
+    // round had already used.) Also U25.
+    let value = id(V7);
+    let forms = [
+        value.to_simple(),
+        value.to_urn(),
+        format!("{{{V7}}}"),
+        V7.to_uppercase().replace('-', ""),
+        format!("URN:UUID:{V7}"),
+    ];
+    for form in &forms {
+        // The lenient parser reads it ...
+        assert_eq!(Uuid::parse_lenient(form).unwrap(), value, "{form}");
+        // ... and `parse_bytes`, like `parse`, does not: it has not the
+        // length of the one form they read.
+        assert_ne!(form.len(), 36);
+        let error = error_of(Uuid::parse_bytes(form.as_bytes()));
+        assert_length(&error);
+        assert_eq!(
+            error.attrs().next().map(|(_, value)| format!("{value:?}")),
+            Some(format!("{:?}", xbase::Attr::from(form.len()))),
+            "{form}"
+        );
+        assert_length(&error_of(Uuid::parse(form)));
+        assert_length(&error_of(Uuid::try_from(form.as_str())));
+    }
+    // Upper case of the one form is read, as by `parse`.
+    assert_eq!(
+        Uuid::parse_bytes(V7.to_uppercase().as_bytes()).unwrap(),
+        value
+    );
 }
 
 #[test]

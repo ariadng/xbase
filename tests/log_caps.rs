@@ -6,10 +6,15 @@
 //! proposal: G23, G31 to G37, G40, G42.
 //!
 //! The rules the caps follow are written at the top of
-//! `src/log/line.rs`. In short: a cap counts bytes before escaping; a
+//! `src/log/line.rs`. In short: a cap counts bytes after escaping; a
 //! text is cut on a character border and `…[cut]` follows it; a field
-//! that does not fit into its line is left out whole, with every field
-//! after it, and `fields_dropped` says how many.
+//! that does not fit into its line is set aside, the fields after it
+//! are written, and then it is written cut to the room that is left;
+//! `fields_dropped` says how many found no room at all.
+//!
+//! Also here: what a sink does when its writer fails part of the way
+//! (finding S3 of the security review), and the writers of items G73 to
+//! G76 and G80 of the edge-case audit.
 
 mod common;
 
@@ -1790,4 +1795,466 @@ fn a_memory_sink_applies_the_caps() {
         "x".repeat(2_048)
     )));
     assert!(line.contains(" fields_dropped="));
+}
+
+// ---------------------------------------------------------------------
+// A writer that fails part of the way (finding S3 of the security review)
+// ---------------------------------------------------------------------
+
+/// Takes `take` bytes in all, then fails once with `kind`; after that
+/// it takes everything. Every byte it took can be read back.
+#[derive(Clone)]
+struct TakesThenFails {
+    state: Arc<Mutex<(usize, Option<io::ErrorKind>)>>,
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl TakesThenFails {
+    fn new(take: usize, kind: io::ErrorKind) -> TakesThenFails {
+        TakesThenFails {
+            state: Arc::new(Mutex::new((take, Some(kind)))),
+            bytes: Arc::default(),
+        }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.bytes.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl Write for TakesThenFails {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut state = self.state.lock().unwrap();
+        if state.0 > 0 {
+            let count = state.0.min(bytes.len());
+            state.0 -= count;
+            self.bytes
+                .lock()
+                .unwrap()
+                .extend_from_slice(&bytes[..count]);
+            return Ok(count);
+        }
+        if let Some(kind) = state.1.take() {
+            return Err(kind.into());
+        }
+        self.bytes.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_record_never_shares_a_line_with_the_half_of_another() {
+    // G83 (a new item; see docs/plan/catalogue-additions.md)
+    // Finding S3 of the security review (major). A writer took 20 bytes
+    // of a line and then answered `WouldBlock` once. The next record
+    // was written right after the half line:
+    //
+    //   INFO  web "request" WARN  audit "login failed" user=mallory
+    //   {"level":"info","tar{"level":"warn","target":"audit",...}
+    //
+    // Now the sink remembers that the last write ended inside a line,
+    // and the next record begins with a line break.
+    let first_fields = [Field::new("path", "/a/long/path".to_value())];
+    let second_fields = [Field::new("user", "mallory".to_value())];
+    for json in [false, true] {
+        // What the three records look like when nothing fails.
+        let whole = Shared::default();
+        let logger = if json {
+            Logger::new(JsonSink::new(whole.clone()).timestamps(false))
+        } else {
+            Logger::new(TextSink::new(whole.clone()).timestamps(false))
+        };
+        logger.log(Level::Info, "web", &"request", &first_fields);
+        logger.log(Level::Warn, "audit", &"login failed", &second_fields);
+        logger.log(Level::Info, "web", &"third", &[]);
+        let whole = whole.text();
+        let lines: Vec<&str> = whole.lines().collect();
+        assert_eq!(lines.len(), 3);
+        let first_len = lines[0].len() + 1;
+
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Other,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::WriteZero,
+        ] {
+            // The writer fails after every possible number of bytes of
+            // the first line: nothing, a part, all but the line break.
+            for take in 0..first_len {
+                let writer = TakesThenFails::new(take, kind);
+                let logger = if json {
+                    Logger::new(JsonSink::new(writer.clone()).timestamps(false))
+                } else {
+                    Logger::new(TextSink::new(writer.clone()).timestamps(false))
+                };
+                let before = stats();
+                logger.log(Level::Info, "web", &"request", &first_fields);
+                let after = stats();
+                assert!(after.write_errors > before.write_errors, "take {take}");
+                logger.log(Level::Warn, "audit", &"login failed", &second_fields);
+                logger.log(Level::Info, "web", &"third", &[]);
+                let text = writer.text();
+                let got: Vec<&str> = text.split('\n').collect();
+                let expected: Vec<&str> = if take == 0 {
+                    // Nothing was taken: no half line and no empty line.
+                    vec![lines[1], lines[2], ""]
+                } else {
+                    // The half line stands alone; the two records after
+                    // it are whole and each on a line of its own.
+                    vec![&lines[0][..take], lines[1], lines[2], ""]
+                };
+                assert_eq!(got, expected, "json {json} {kind:?} take {take}");
+                // No line holds the start of two records.
+                for line in &got {
+                    let starts = line.matches("INFO").count()
+                        + line.matches("WARN").count()
+                        + line.matches("\"level\"").count();
+                    assert!(starts <= 1, "{line:?}");
+                }
+                // In the JSON form every line but the broken one is a
+                // valid object. Before the fix the whole line was lost
+                // to a parser, the record without any error included.
+                if json {
+                    let from = usize::from(take != 0);
+                    for line in &got[from..got.len() - 1] {
+                        json::parse_line(&format!("{line}\n")).unwrap();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_half_line_is_ended_once_and_only_when_there_is_one() {
+    // G83. The line break that ends a half line is written once. And a
+    // writer that fails again and again never gets two records glued:
+    // each failed record leaves at most its own half line.
+    #[derive(Clone)]
+    struct EverySecondWriteFails {
+        calls: Arc<AtomicUsize>,
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+    impl Write for EverySecondWriteFails {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            // Odd calls take seven bytes at most, even calls fail.
+            if self.calls.fetch_add(1, Ordering::SeqCst) % 2 == 1 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let count = bytes.len().min(7);
+            self.bytes
+                .lock()
+                .unwrap()
+                .extend_from_slice(&bytes[..count]);
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    for json in [false, true] {
+        let writer = EverySecondWriteFails {
+            calls: Arc::default(),
+            bytes: Arc::default(),
+        };
+        let logger = if json {
+            Logger::new(JsonSink::new(writer.clone()).timestamps(false))
+        } else {
+            Logger::new(TextSink::new(writer.clone()).timestamps(false))
+        };
+        for n in 0..50 {
+            logger.log(Level::Info, "t", &format_args!("record {n}"), &[]);
+        }
+        let text = String::from_utf8(writer.bytes.lock().unwrap().clone()).unwrap();
+        // Every line is the first seven bytes of a record, or the one
+        // byte that a line break needs and nothing else.
+        let start = if json { "{\"level" } else { "INFO  t" };
+        for line in text.lines() {
+            assert!(line.is_empty() || line == start, "{line:?}");
+        }
+        assert!(text.lines().filter(|line| *line == start).count() >= 10);
+    }
+
+    // A sink whose writer never fails writes no line break of its own.
+    let out = Shared::default();
+    let logger = Logger::new(TextSink::new(out.clone()).timestamps(false));
+    for _ in 0..3 {
+        logger.log(Level::Info, "t", &"m", &[]);
+    }
+    assert_eq!(out.text(), "INFO  t \"m\"\n".repeat(3));
+}
+
+// ---------------------------------------------------------------------
+// Writers that answer oddly (edge-case audit, G73, G74, G80)
+// ---------------------------------------------------------------------
+
+/// Runs `work` on a thread of its own and fails when it does not come
+/// back: a log call that loops must fail the test, not hold the run.
+fn must_return<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    let result = receiver
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .unwrap_or_else(|_| panic!("{what}: the log call did not come back"));
+    worker.join().unwrap();
+    result
+}
+
+#[test]
+fn a_writer_that_takes_nothing_does_not_hold_the_log_call() {
+    // G73 (a new item; see docs/plan/catalogue-additions.md), G35.
+    // The edge-case audit found no test that named a writer whose
+    // `write` returns `Ok(0)`: with that arm of the loop taken out, the
+    // named tests passed and another test hung.
+    #[derive(Clone, Default)]
+    struct TakesNothing(Arc<AtomicUsize>);
+    impl Write for TakesNothing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(0)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    for json in [false, true] {
+        let writer = TakesNothing::default();
+        let calls = Arc::clone(&writer.0);
+        let (before, after) = must_return("Ok(0)", move || {
+            let logger = if json {
+                Logger::new(JsonSink::new(writer).timestamps(false))
+            } else {
+                Logger::new(TextSink::new(writer).timestamps(false))
+            };
+            let before = stats();
+            for _ in 0..5 {
+                logger.log(Level::Info, "t", &"m", &[]);
+            }
+            (before, stats())
+        });
+        // One call of `write` for each record, each counted as a write
+        // error; no loop.
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert!(after.write_errors >= before.write_errors + 5);
+    }
+}
+
+#[test]
+fn a_writer_that_claims_too_much_or_would_block() {
+    // G74 (a new item; see docs/plan/catalogue-additions.md)
+    #[derive(Clone, Default)]
+    struct ClaimsMore(Arc<Mutex<Vec<u8>>>);
+    impl Write for ClaimsMore {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len() + 10)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    #[derive(Clone, Default)]
+    struct WouldBlock(Arc<AtomicUsize>);
+    impl Write for WouldBlock {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    for json in [false, true] {
+        // More than it was given: taken as written, no panic, no error.
+        let writer = ClaimsMore::default();
+        let seen = Arc::clone(&writer.0);
+        let (before, after) = must_return("Ok(len + 10)", move || {
+            let logger = if json {
+                Logger::new(JsonSink::new(writer).timestamps(false))
+            } else {
+                Logger::new(TextSink::new(writer).timestamps(false))
+            };
+            let before = stats();
+            logger.log(Level::Info, "t", &"one", &[]);
+            logger.log(Level::Info, "t", &"two", &[]);
+            (before, stats())
+        });
+        let text = String::from_utf8(seen.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text:?}");
+        assert!(text.ends_with('\n'));
+        // (Other tests of this file run at the same time and count
+        // their own errors, so only "not fewer" can be said here; the
+        // two lines above show that the records were written.)
+        assert!(after.write_errors >= before.write_errors);
+
+        // `WouldBlock`: one write error for each record, one call each.
+        let writer = WouldBlock::default();
+        let calls = Arc::clone(&writer.0);
+        let (before, after) = must_return("WouldBlock", move || {
+            let logger = if json {
+                Logger::new(JsonSink::new(writer).timestamps(false))
+            } else {
+                Logger::new(TextSink::new(writer).timestamps(false))
+            };
+            let before = stats();
+            for _ in 0..3 {
+                logger.log(Level::Info, "t", &"m", &[]);
+            }
+            (before, stats())
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(after.write_errors >= before.write_errors + 3);
+    }
+}
+
+#[test]
+fn the_number_of_interrupted_writes_that_is_borne() {
+    // G80 (a new item; see docs/plan/catalogue-additions.md)
+    // Defect D6 of the edge-case audit: the log line bore 1 023
+    // interrupted writes in a row, the random source 1 024. Both now
+    // bear 1 024: the 1 025th interrupted call in a row is the error.
+    // (The pair for the random source is the unit test
+    // `the_interrupt_count_is_for_reads_in_a_row` in
+    // `src/random/os_unix.rs`.)
+    #[derive(Clone)]
+    struct InterruptedFirst {
+        left: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+    impl Write for InterruptedFirst {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let left = self.left.load(Ordering::SeqCst);
+            if left > 0 {
+                self.left.store(left - 1, Ordering::SeqCst);
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.bytes.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    for json in [false, true] {
+        for (interrupts, written) in [(0usize, true), (1_023, true), (1_024, true), (1_025, false)]
+        {
+            let writer = InterruptedFirst {
+                left: Arc::new(AtomicUsize::new(interrupts)),
+                calls: Arc::default(),
+                bytes: Arc::default(),
+            };
+            let logger = if json {
+                Logger::new(JsonSink::new(writer.clone()).timestamps(false))
+            } else {
+                Logger::new(TextSink::new(writer.clone()).timestamps(false))
+            };
+            let before = stats();
+            logger.log(Level::Info, "t", &"m", &[]);
+            let after = stats();
+            let text = String::from_utf8(writer.bytes.lock().unwrap().clone()).unwrap();
+            if written {
+                assert_eq!(text.lines().count(), 1, "{interrupts}");
+                assert_eq!(writer.calls.load(Ordering::SeqCst), interrupts + 1);
+            } else {
+                // The 1 025th interrupted write in a row ends the try.
+                assert_eq!(text, "", "{interrupts}");
+                assert_eq!(writer.calls.load(Ordering::SeqCst), 1_025);
+                assert!(after.write_errors > before.write_errors);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// A sink that hands its records on (edge-case audit, G75)
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_sink_that_forwards_records() {
+    // G75 (a new item; see docs/plan/catalogue-additions.md)
+    use xbase::log::{Record, Sink};
+    // Forwarding with `Logger::log` is a log call inside a log call:
+    // the inner record is dropped and counted, as for every sink that
+    // logs (G39).
+    struct ThroughTheLogger(Logger);
+    impl Sink for ThroughTheLogger {
+        fn write(&self, record: &Record<'_>) -> xbase::Result<()> {
+            self.0.log(
+                record.level(),
+                record.target(),
+                record.message(),
+                record.fields(),
+            );
+            Ok(())
+        }
+    }
+    // Forwarding with `Sink::write` works: that is not a log call.
+    struct ThroughTheSink(MemorySink);
+    impl Sink for ThroughTheSink {
+        fn write(&self, record: &Record<'_>) -> xbase::Result<()> {
+            self.0.write(record)
+        }
+    }
+    let fields = [Field::new("k", 1.to_value())];
+
+    let inner = MemorySink::text();
+    let outer = Logger::new(ThroughTheLogger(Logger::new(inner.clone())));
+    let before = stats();
+    outer.log(Level::Warn, "t", &"forwarded", &fields);
+    let after = stats();
+    assert!(inner.lines().is_empty());
+    assert!(after.reentrant_dropped > before.reentrant_dropped);
+
+    let inner = MemorySink::text();
+    let outer = Logger::new(ThroughTheSink(inner.clone()));
+    outer.log(Level::Warn, "t", &"forwarded", &fields);
+    assert_eq!(inner.lines(), ["WARN  t \"forwarded\" k=1"]);
+}
+
+// ---------------------------------------------------------------------
+// The largest value cap (edge-case audit, G76, defect D2)
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_value_at_the_largest_cap_is_cut_and_not_left_out() {
+    // G76 (a new item; see docs/plan/catalogue-additions.md)
+    // Defect D2 of the edge-case audit, with its numbers:
+    // `max_value_bytes(65536)` and a string under the key `k`. At
+    // 65 400 bytes the line had `k`. At 65 450 and 65 536 bytes the
+    // line was `{"level":"info","target":"t","msg":"m","fields_dropped":1}`:
+    // key and value were both gone. Now the value is cut to the room
+    // the line has.
+    for length in [60_000usize, 65_400, 65_450, 65_536, 70_000] {
+        let value = "Q".repeat(length);
+        let fields = [Field::new("k", Value::Str(&value))];
+        let (line, parsed) = json_line(Some(65_536), "t", &"m", &fields);
+        assert_eq!(parsed.get("fields_dropped"), None, "{length}");
+        let shown = parsed.get("k").and_then(Json::as_str).expect("k is gone");
+        let head = "{\"level\":\"info\",\"target\":\"t\",\"msg\":\"m\",\"k\":\"";
+        let whole = FIELD_LIMIT - head.len() - 1;
+        if length <= whole {
+            assert_eq!(shown.len(), length, "{length}");
+            assert_eq!(line.len(), head.len() + length + "\"}\n".len());
+        } else {
+            // Cut where two quotes and the longest mark (14 bytes) fit.
+            let kept = whole - "[format error]".len();
+            assert_eq!(shown, format!("{}{CUT}", "Q".repeat(kept)), "{length}");
+        }
+        assert!(line.len() <= FIELD_LIMIT + 2);
+
+        let line = text_line(Some(65_536), "t", &"m", &fields);
+        assert!(!line.contains("fields_dropped"), "{length}");
+        assert!(line.starts_with("INFO  t \"m\" k="));
+        assert!(line.matches('Q').count() >= length.min(65_400), "{length}");
+        assert!(line.len() <= FIELD_LIMIT + 1);
+    }
+    assert!(65_400 < FIELD_LIMIT - 50 && 65_450 > FIELD_LIMIT - 50);
 }

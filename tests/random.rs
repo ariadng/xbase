@@ -397,6 +397,234 @@ mod with_a_source {
         let error = random::between_i64(5, 4).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
     }
+
+    #[test]
+    fn a_slice_of_items_without_size_costs_no_time() {
+        // R28 (a new item; see docs/plan/catalogue-additions.md)
+        // Defect D1 of the edge-case audit: `shuffle` made one draw for
+        // each item, and a slice of items that take no memory can hold
+        // `usize::MAX` of them. 2^26 took five seconds; this slice
+        // would take longer than the universe is old. The work runs on
+        // a thread of its own, so that the old code fails the test and
+        // does not hold the run.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut units = [(); usize::MAX];
+            let shuffled = random::shuffle(&mut units);
+            let chosen = random::choose(&units).map(|item| item.copied());
+            let mut vector = vec![(); usize::MAX];
+            let vector_shuffled = random::shuffle(&mut vector);
+            #[derive(Clone, Copy, PartialEq, Debug)]
+            struct Nothing;
+            let mut named = [Nothing; 1 << 40];
+            let named_shuffled = random::shuffle(&mut named);
+            let _ = sender.send((
+                shuffled.is_ok(),
+                chosen,
+                vector_shuffled.is_ok(),
+                named_shuffled.is_ok(),
+            ));
+        });
+        let (shuffled, chosen, vector_shuffled, named_shuffled) = receiver
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("shuffle or choose on items without size did not come back");
+        worker.join().unwrap();
+        assert!(shuffled && vector_shuffled && named_shuffled);
+        assert_eq!(chosen.unwrap(), Some(()));
+        // Items with a size are still shuffled: two of them come in
+        // both orders (200 runs: one order only has a chance of 2^-199).
+        let mut orders = BTreeSet::new();
+        for _ in 0..200 {
+            let mut items = [1u8, 2];
+            random::shuffle(&mut items).unwrap();
+            orders.insert(items);
+        }
+        assert_eq!(orders.len(), 2);
+    }
+
+    #[test]
+    fn more_bytes_than_a_vector_can_hold() {
+        // R31 (a new item; see docs/plan/catalogue-additions.md)
+        for len in [
+            isize::MAX as usize + 1,
+            isize::MAX as usize + 2,
+            usize::MAX - 1,
+            usize::MAX,
+        ] {
+            let error = random::bytes(len).unwrap_err();
+            assert_eq!(error.code(), "xbase.alloc.failed");
+            assert_eq!(error.kind(), ErrorKind::OutOfMemory);
+            // The attribute `bytes` says how many were asked for.
+            let attrs: Vec<_> = error.attrs().collect();
+            assert_eq!(attrs.len(), 1);
+            assert_eq!(attrs[0].0, "bytes");
+            assert_eq!(attrs[0].1, &xbase::Attr::from(len));
+            assert!(!error.to_string().contains(&len.to_string()));
+        }
+    }
+
+    /// The exit status of a child that ran its part and found
+    /// everything as it must be. A child that ran no test at all (a
+    /// wrong name, a filter) ends with 0 and so fails the parent.
+    const CHILD_OK: i32 = 42;
+
+    /// The name of the variable that tells a run of this test program
+    /// that it is the child of a test, and which one.
+    const CHILD: &str = "XBASE_TEST_CHILD";
+
+    /// Runs one test of this program again in a process of its own.
+    fn child(test: &str, role: &str) -> std::process::Command {
+        let program = std::env::current_exe().unwrap();
+        let mut command = std::process::Command::new(program);
+        command
+            .args(["--exact", test, "--test-threads=1", "--nocapture"])
+            .env(CHILD, role);
+        command
+    }
+
+    /// Every call that needs the random source, with the name of each.
+    fn every_call() -> Vec<(&'static str, xbase::Result<()>)> {
+        use xbase::ulid::UlidGenerator;
+        use xbase::uuid::UuidV7Generator;
+        use xbase::{Ulid, Uuid};
+        vec![
+            ("ready", random::ready()),
+            ("u64", random::u64().map(drop)),
+            ("fill(&mut [])", random::fill(&mut [])),
+            ("fill(&mut [0; 8])", random::fill(&mut [0u8; 8])),
+            ("bytes(0)", random::bytes(0).map(drop)),
+            ("bytes(8)", random::bytes(8).map(drop)),
+            ("array::<0>()", random::array::<0>().map(drop)),
+            ("array::<8>()", random::array::<8>().map(drop)),
+            ("token(0)", random::token(0).map(drop)),
+            ("token(16)", random::token(16).map(drop)),
+            ("token_hex(0)", random::token_hex(0).map(drop)),
+            ("shuffle(&mut [])", random::shuffle::<u8>(&mut [])),
+            ("shuffle(&mut [(); 9])", random::shuffle(&mut [(); 9])),
+            ("choose(&[])", random::choose::<u8>(&[]).map(drop)),
+            ("below(1)", random::below(1).map(drop)),
+            ("between(9, 9)", random::between(9, 9).map(drop)),
+            ("bool", random::bool().map(drop)),
+            ("Uuid::v4", Uuid::v4().map(drop)),
+            ("Uuid::v7", Uuid::v7().map(drop)),
+            (
+                "UuidV7Generator::next",
+                UuidV7Generator::new().next().map(drop),
+            ),
+            ("Ulid::new", Ulid::new().map(drop)),
+            ("Ulid::monotonic", Ulid::monotonic().map(drop)),
+            ("UlidGenerator::next", UlidGenerator::new().next().map(drop)),
+        ]
+    }
+
+    #[test]
+    fn no_free_file_descriptor() {
+        // R29 (a new item; see docs/plan/catalogue-additions.md), R1.
+        // A process that has used up its file descriptors before the
+        // random source was ever opened: every call is an error, also
+        // the ones for no bytes at all, and none panics. (The edge-case
+        // audit found that `bytes(0)` and `array::<0>()` could skip the
+        // source without any test seeing it: on a test machine the
+        // source always works.)
+        if std::env::var(CHILD).as_deref() == Ok("no-descriptor") {
+            // Nothing of xbase has run in this process yet. Open files
+            // until the system says no.
+            let mut held = Vec::new();
+            loop {
+                match std::fs::File::open("/dev/null") {
+                    Ok(file) => held.push(file),
+                    Err(_) => break,
+                }
+                assert!(held.len() < 5_000_000, "no limit on open files?");
+            }
+            for round in 0..2 {
+                for (name, result) in every_call() {
+                    let error = match result {
+                        Err(error) => error,
+                        Ok(()) => panic!("{name}: Ok without a random source (round {round})"),
+                    };
+                    assert_eq!(error.code(), "xbase.random.unavailable", "{name}");
+                    assert_eq!(error.kind(), ErrorKind::Unavailable, "{name}");
+                    let cause = error
+                        .find_source::<std::io::Error>()
+                        .unwrap_or_else(|| panic!("{name}: no cause"));
+                    // "Too many open files".
+                    #[cfg(target_os = "linux")]
+                    assert_eq!(cause.raw_os_error(), Some(24), "{name}: {cause}");
+                    let _ = cause;
+                }
+            }
+            // With descriptors free again every call works: a failure
+            // is not remembered.
+            drop(held);
+            for (name, result) in every_call() {
+                result.unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            }
+            std::process::exit(CHILD_OK);
+        }
+        let status = child("with_a_source::no_free_file_descriptor", "no-descriptor")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(CHILD_OK), "the child failed: {status}");
+    }
+
+    #[test]
+    fn standard_streams_closed_at_the_start() {
+        // R30 (a new item; see docs/plan/catalogue-additions.md)
+        // A program that is started with standard input, output and
+        // error closed. The first file it opens would get the number 0,
+        // 1 or 2, and a log line to "standard error" could then go into
+        // the random device. In a Rust program it does not come to
+        // that: the runtime puts `/dev/null` on the three numbers
+        // before `main`. This test pins what a caller sees: every call
+        // works, and a log line to standard error is not a write error.
+        // (A library loaded by a program in another language gets no
+        // such help; that is a stated limit.)
+        if std::env::var(CHILD).as_deref() == Ok("closed-streams") {
+            for (name, result) in every_call() {
+                if result.is_err() {
+                    std::process::exit(10);
+                }
+                let _ = name;
+            }
+            use xbase::log::{JsonSink, Level, Logger, TextSink, stats};
+            let before = stats();
+            let logger = Logger::new(TextSink::stderr());
+            logger.log(Level::Error, "t", &"to a closed standard error", &[]);
+            logger.flush();
+            let logger = Logger::new(JsonSink::stdout());
+            logger.log(Level::Error, "t", &"to a closed standard output", &[]);
+            logger.flush();
+            let after = stats();
+            if after.write_errors != before.write_errors || after.sink_panics != before.sink_panics
+            {
+                std::process::exit(11);
+            }
+            // The random source still works after the log lines.
+            if random::u64().is_err() || every_call().iter().any(|(_, result)| result.is_err()) {
+                std::process::exit(12);
+            }
+            std::process::exit(CHILD_OK);
+        }
+        // The shell closes the three streams and then becomes the test
+        // program.
+        let mut inner = child(
+            "with_a_source::standard_streams_closed_at_the_start",
+            "closed-streams",
+        );
+        let program = inner.get_program().to_owned();
+        let arguments: Vec<_> = inner.get_args().map(|a| a.to_owned()).collect();
+        let _ = &mut inner;
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exec \"$0\" \"$@\" <&- >&- 2>&-")
+            .arg(program)
+            .args(arguments)
+            .env(CHILD, "closed-streams")
+            .status()
+            .expect("this test needs `sh`");
+        assert_eq!(status.code(), Some(CHILD_OK), "the child failed: {status}");
+    }
 }
 
 /// The tests for platforms without a random source (Windows, wasm). They

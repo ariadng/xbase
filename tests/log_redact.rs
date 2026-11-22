@@ -289,6 +289,8 @@ fn telling_keys_are_redacted_for_every_kind_of_value() {
 
 #[test]
 fn every_word_of_the_list_hides_in_any_case_and_any_place() {
+    // G27 (named here after the edge-case audit: this is the test that
+    // holds every word of the list, `passwd` and `credential` too).
     let words = [
         "password",
         "passwd",

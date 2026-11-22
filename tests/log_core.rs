@@ -161,8 +161,13 @@ fn level_names() {
         assert_eq!(format!("{level}"), name);
     }
     // A width is honoured, so a sink can line the levels up.
+    // G79 (a new item; see docs/plan/catalogue-additions.md)
     assert_eq!(format!("{:5}|", Level::Warn), "WARN |");
     assert_eq!(format!("{:>7}|", Level::Info), "   INFO|");
+    assert_eq!(format!("{:>7}", Level::Warn), "   WARN");
+    assert_eq!(format!("{:<7}", Level::Warn), "WARN   ");
+    assert_eq!(format!("{:^7}", Level::Error), " ERROR ");
+    assert_eq!(format!("{:*<7}", Level::Trace), "TRACE**");
     assert_eq!(format!("{:.2}", Level::Error), "ER");
     assert_eq!(format!("{:?}", Level::Warn), "Warn");
     assert_eq!(format!("{:?}", LevelFilter::Off), "Off");
