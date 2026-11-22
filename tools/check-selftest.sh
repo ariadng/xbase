@@ -1553,6 +1553,7 @@ mkdir -p "$ASK"
 cat > "$ASK/cargo" <<EOF
 #!/bin/sh
 echo "\$*" >> "$TMP/cargo-calls"
+[ "\$1" = doc ] && echo "doc with RUSTDOCFLAGS=\$RUSTDOCFLAGS" >> "$TMP/cargo-calls"
 exit 0
 EOF
 cat > "$ASK/rustup" <<'EOF'
@@ -1576,6 +1577,56 @@ elif [ "$asked" -ne 1 ]; then
     broken "C14: check.sh did not run clippy with -D warnings for each of the three other targets"
 elif [ "$VERBOSE" -eq 1 ]; then
     echo "ok  C14: clippy is run for each of the other targets"
+fi
+
+# The doc step denies warnings, whatever RUSTDOCFLAGS the caller has set:
+# the stand-in saw `-D warnings` and nothing else.
+CASES=$((CASES + 1))
+: > "$TMP/cargo-calls"
+OUT=$(cd "$W" && RUSTDOCFLAGS="--cap-lints allow" PATH="$ASK:$PATH" bash tools/check.sh 2>&1)
+if ! grep -q -x -F -- "doc with RUSTDOCFLAGS=-D warnings" "$TMP/cargo-calls"; then
+    broken "the doc step does not run cargo doc with RUSTDOCFLAGS=-D warnings"
+elif [ "$VERBOSE" -eq 1 ]; then
+    echo "ok  the doc step runs cargo doc with RUSTDOCFLAGS=-D warnings"
+fi
+
+# And for real: a redundant link in the docs of a public module is a
+# rustdoc warning. check.sh must fail on it, also when the docs were built
+# without the flag just before (a cached build must not hide it). Only
+# `cargo doc` is passed on to the real cargo.
+DOC_CARGO=$(command -v cargo || true)
+if [ -n "$DOC_CARGO" ]; then
+    DOCS="$TMP/stub-real-doc"
+    mkdir -p "$DOCS"
+    cat > "$DOCS/cargo" <<EOF
+#!/bin/sh
+case "\$1" in
+    doc) exec "$DOC_CARGO" "\$@" ;;
+    *) exit 0 ;;
+esac
+EOF
+    cp "$ASK/rustup" "$DOCS/rustup"
+    chmod +x "$DOCS/cargo" "$DOCS/rustup"
+    fresh
+    grep -q '^//! Logging: ' "$W/src/log/mod.rs" || echo "selftest: the first doc line of src/log/mod.rs moved; update this case"
+    sed -i.bak 's|^//! Logging: \(.*\)$|//! Logging ([`crate::Error`](crate::Error)): \1|' "$W/src/log/mod.rs"
+    rm -f "$W/src/log/mod.rs.bak"
+    (cd "$W" && CARGO_TARGET_DIR="$TMP/target-doc" "$DOC_CARGO" doc --quiet --no-deps >/dev/null 2>&1)
+    OUT=$(cd "$W" && CARGO_TARGET_DIR="$TMP/target-doc" PATH="$DOCS:$PATH" bash tools/check.sh 2>&1)
+    STATUS=$?
+    judge "a rustdoc warning (a redundant link), after a build of the docs without the flag" "cargo doc (warnings denied)"
+    OUT=$(cd "$W" && CARGO_TARGET_DIR="$TMP/target-doc" PATH="$DOCS:$PATH" bash tools/check.sh 2>&1)
+    STATUS=$?
+    judge "the same rustdoc warning on a second run" "cargo doc (warnings denied)"
+    fresh
+    CASES=$((CASES + 1))
+    OUT=$(cd "$W" && CARGO_TARGET_DIR="$TMP/target-doc" PATH="$DOCS:$PATH" bash tools/check.sh 2>&1)
+    STATUS=$?
+    if [ "$STATUS" -ne 0 ]; then
+        broken "the unchanged sources fail the doc step"
+    elif [ "$VERBOSE" -eq 1 ]; then
+        echo "ok  the unchanged sources pass the doc step"
+    fi
 fi
 
 # The same stand-in, but clippy fails for one target: that is a failure.

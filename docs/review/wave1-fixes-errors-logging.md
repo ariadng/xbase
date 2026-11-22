@@ -150,7 +150,7 @@ The header now claims exactly the set, lists what the orchestrator added to prop
 
 ## 3. The check script
 
-All fifteen are closed in `tools/check.sh`, each with self-test cases in `tools/check-selftest.sh` (the names begin with the number). The self-test has **209 cases** (was 140) and passes.
+All fifteen are closed in `tools/check.sh`, each with self-test cases in `tools/check-selftest.sh` (the names begin with the number). The self-test has **213 cases** (was 140) and passes.
 
 | # | Evasion | Rule that closes it | Self-test cases |
 |---|---|---|---|
@@ -180,7 +180,9 @@ Also closed, from the reviewer's "smaller" list: an `.rs` file without the heade
 - C3, C4: "no multi-line string literal at all" would also close them, and today no library code has one. It could refuse honest code of the packages that are landing in parallel, so the rule refuses only the lines that the other checks would misread.
 - C14: `cfg!(...)` as an expression is not on the list of conditions: both of its branches are compiled on every target, so clippy sees them. `random/os_unix.rs` uses one.
 
-**One older self-test case was broken and is repaired:** "a comment with a list of IDs" counted on base64 having no tests (`B 18`). It now removes the comments that name B1 and B2 from its copy first, then checks that one list comment names both.
+**The doc step.** An agent saw `check.sh` pass while `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` failed on a redundant link. This could not be reproduced: with a redundant link in the docs of a public module, the old doc step failed on a fresh build, on a second run, and right after a build of the docs without the flag (cargo documents the crate again when the flag changes). Two things can explain what was seen. The old step wrote `RUSTDOCFLAGS=... run cargo doc`, an assignment in front of a shell function, which reaches the programs the function starts in bash but not in every shell. And rustdoc reports such a link only for items it documents: in a private module it is silent for the plain command too, until the item becomes public. The step now hands the flag over with `env`, which also replaces a `RUSTDOCFLAGS` of the caller. Four self-test cases: the flag reaches cargo; a real redundant link fails the script after a cached build without the flag, and on a second run; the unchanged sources pass.
+
+**One older self-test case was broken and is repaired** (the other fix agent reported it too; it failed on the start commit): "a comment with a list of IDs" counted on base64 having no tests (`B 18`). It now removes the comments that name B1 and B2 from its copy first, then checks that one list comment names both.
 
 **For the other fix agent, who may touch `tools/check.sh`:** the new rule checks are in three places of their own: three functions above `check_absent`, one block at the end of "== dependencies ==", and one new section "== ways around the rules ==" between "crate attributes" and "lint allowances". The word rules and the layer table that were there before are not changed, except one comment line above the layer table. A new file `src/util/codec.rs` needs nothing from the new rules. `random/os_unix.rs` is already the exempt file of the C9 rule.
 

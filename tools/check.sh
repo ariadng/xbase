@@ -440,7 +440,15 @@ if [ "$RUN_CARGO" -eq 1 ]; then
     }
     run "cargo build" cargo build --quiet
     run "cargo test" cargo test --quiet
-    RUSTDOCFLAGS="-D warnings" run "cargo doc (warnings denied)" cargo doc --quiet --no-deps
+    # The flag is handed over with `env`, not as an assignment in front of
+    # the shell function `run`: whether such an assignment reaches the
+    # programs a function starts differs between shells, and without the
+    # flag a rustdoc warning (a broken or redundant link) would pass. It
+    # also replaces a RUSTDOCFLAGS of the caller, so that this step is
+    # exactly `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`. A change of
+    # the flag makes cargo document the crate again, so a cached build
+    # cannot hide a warning either (tools/check-selftest.sh runs that case).
+    run "cargo doc (warnings denied)" env RUSTDOCFLAGS="-D warnings" cargo doc --quiet --no-deps
     if cargo clippy --version >/dev/null 2>&1; then
         run "cargo clippy --all-targets (warnings denied)" cargo clippy --quiet --all-targets -- -D warnings
     else
