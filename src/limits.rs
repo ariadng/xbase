@@ -70,6 +70,16 @@ pub(crate) const LOG_MAX_WRITE_INTERRUPTS: usize = RANDOM_MAX_INTERRUPTS;
 /// error. A call that makes progress starts the count again.
 pub(crate) const RANDOM_MAX_INTERRUPTS: usize = 1_024;
 
+/// How far behind the largest reading an ID generator has seen the
+/// clock may read, in milliseconds, and still be taken as "the clock
+/// went back a little": the generator keeps its time and counts up. A
+/// reading that is further behind than this is taken as a correction of
+/// a clock that was wrong: the generator starts again from that reading,
+/// with fresh random bits. Ten seconds is far above any step a running
+/// clock makes by itself (leap-second smearing, NTP slewing) and far
+/// below any wrong setting worth the name.
+pub(crate) const ID_CLOCK_BACK_MILLIS: u64 = 10_000;
+
 /// Refills of the draw buffer in one rejection-sampling call.
 pub(crate) const RANDOM_MAX_REFILLS: usize = 64;
 
@@ -102,6 +112,7 @@ mod tests {
         assert_eq!(MEMORY_SINK_MAX_LINES, 10_000);
         assert_eq!(RANDOM_MAX_INTERRUPTS, 1_024);
         assert_eq!(LOG_MAX_WRITE_INTERRUPTS, 1_024);
+        assert_eq!(ID_CLOCK_BACK_MILLIS, 10_000);
         assert_eq!(RANDOM_MAX_REFILLS, 64);
         assert_eq!(RANDOM_DRAW_BUFFER_BYTES, 256);
     }

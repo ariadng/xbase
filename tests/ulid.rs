@@ -726,10 +726,12 @@ fn the_monotonic_example_of_the_spec() {
 #[test]
 fn a_clock_that_steps_back_keeps_the_last_time() {
     // L14
+    // "Back" has a bound of 10 seconds (finding S4 of the security
+    // review); the next test is about a clock that is further behind.
     let mut ids = UlidGenerator::new();
     let first = ids.next_from_parts(1_000_000, 77).unwrap();
     let mut last = first;
-    for earlier in [999_999u64, 500_000, 1, 0, 999_999, 1_000_000] {
+    for earlier in [999_999u64, 995_000, 990_001, 990_000, 999_999, 1_000_000] {
         let id = ids.next_from_parts(earlier, 5).unwrap();
         assert_eq!(id.unix_millis(), 1_000_000, "time {earlier}");
         assert_eq!(id.to_u128(), last.to_u128() + 1);
@@ -737,11 +739,105 @@ fn a_clock_that_steps_back_keeps_the_last_time() {
         last = id;
     }
     assert_eq!(last.random(), 77 + 6);
-    // From the largest time every other time is a step back.
+    // At the largest time: a step back of exactly 10 seconds.
     let mut ids = UlidGenerator::new();
     ids.next_from_parts(MAX_MILLIS, 0).unwrap();
-    let id = ids.next_from_parts(0, 9).unwrap();
+    let id = ids.next_from_parts(MAX_MILLIS - 10_000, 9).unwrap();
     assert_eq!((id.unix_millis(), id.random()), (MAX_MILLIS, 1));
+}
+
+#[test]
+fn a_clock_that_was_wrong_and_is_set_right_starts_the_generator_again() {
+    // L32 (a new item; see docs/plan/catalogue-additions.md)
+    // Finding S4 of the security review: one reading of the clock far
+    // ahead made every later ULID of the program "the one before plus
+    // 1", with no fresh random bit, until the real clock had passed it.
+    // A time more than 10 seconds below the largest time given is now
+    // taken as a corrected clock.
+    let year = 31_536_000_000u64;
+    let now = 1_800_000_000_000u64;
+    let mut ids = UlidGenerator::new();
+    let a = ids.next_from_parts(now, 100).unwrap();
+    // One wrong reading, a year ahead.
+    let wrong = ids.next_from_parts(now + year, 200).unwrap();
+    assert_eq!(wrong, Ulid::from_parts(now + year, 200).unwrap());
+    assert!(wrong > a);
+    // The clock is right again: the time of the clock and the random
+    // value of the call, not "the last ULID plus 1".
+    let b = ids.next_from_parts(now + 1, 300).unwrap();
+    assert_eq!(b, Ulid::from_parts(now + 1, 300).unwrap());
+    assert_ne!(b.to_u128(), wrong.to_u128() + 1);
+    // This is the one place where the order does not hold.
+    assert!(b < wrong);
+    // And from there everything is as before: the same millisecond
+    // counts up, a small step back keeps the time, a later time is new.
+    let c = ids.next_from_parts(now + 1, 0).unwrap();
+    assert_eq!(c.to_u128(), b.to_u128() + 1);
+    let d = ids.next_from_parts(now - 9_999, 0).unwrap();
+    assert_eq!(d.to_u128(), c.to_u128() + 1);
+    let e = ids.next_from_parts(now + 2, 7).unwrap();
+    assert_eq!(e, Ulid::from_parts(now + 2, 7).unwrap());
+    assert!(a < b && b < c && c < d && d < e);
+
+    // The border, to the millisecond: 10 000 behind keeps the time,
+    // 10 001 behind starts again.
+    for (behind, again) in [
+        (9_999u64, false),
+        (10_000, false),
+        (10_001, true),
+        (10_002, true),
+    ] {
+        let mut ids = UlidGenerator::new();
+        let first = ids.next_from_parts(1_000_000, 77).unwrap();
+        let id = ids.next_from_parts(1_000_000 - behind, 5).unwrap();
+        if again {
+            assert_eq!(id, Ulid::from_parts(1_000_000 - behind, 5).unwrap());
+            assert!(id < first);
+        } else {
+            assert_eq!(id.to_u128(), first.to_u128() + 1, "{behind}");
+        }
+    }
+    // The bound is measured from the largest time given, and a time
+    // that starts the generator again becomes that largest time.
+    let mut ids = UlidGenerator::new();
+    ids.next_from_parts(1_000_000, 1).unwrap();
+    ids.next_from_parts(500_000, 2).unwrap();
+    let id = ids.next_from_parts(495_000, 3).unwrap();
+    assert_eq!(id, Ulid::from_parts(500_000, 3).unwrap());
+    let id = ids.next_from_parts(489_999, 4).unwrap();
+    assert_eq!(id, Ulid::from_parts(489_999, 4).unwrap());
+
+    // A full state is no longer full for ever (also L26): a corrected
+    // clock starts again.
+    let mut ids = UlidGenerator::new();
+    ids.next_from_parts(MAX_MILLIS, MAX_RANDOM).unwrap();
+    assert_eq!(
+        code(ids.next_from_parts(MAX_MILLIS - 10_000, 0)),
+        "xbase.ulid.exhausted"
+    );
+    let id = ids.next_from_parts(now, 9).unwrap();
+    assert_eq!(id, Ulid::from_parts(now, 9).unwrap());
+    // A random value that does not fit is refused before anything else,
+    // and leaves the state alone.
+    let mut ids = UlidGenerator::new();
+    ids.next_from_parts(now + year, 1).unwrap();
+    assert_eq!(
+        code(ids.next_from_parts(now, 1 << 80)),
+        "xbase.ulid.invalid_parts"
+    );
+    let id = ids.next_from_parts(now + year, 0).unwrap();
+    assert_eq!(id, Ulid::from_parts(now + year, 2).unwrap());
+
+    // The real calls: a state whose clock once read the largest time
+    // there is cannot be told from outside, so this only checks that
+    // real IDs carry a time near the real clock, which a stuck state
+    // would not.
+    #[cfg(unix)]
+    {
+        let a = Ulid::monotonic().unwrap();
+        let fresh = Ulid::new().unwrap();
+        assert!(a.unix_millis().abs_diff(fresh.unix_millis()) < 60_000);
+    }
 }
 
 #[test]
@@ -776,11 +872,13 @@ fn a_clock_that_moves_on_takes_the_new_time_and_the_given_random() {
 fn full_random_bits_are_an_error_and_the_state_stays() {
     // L16
     let mut ids = UlidGenerator::new();
-    let top = ids.next_from_parts(1_000, MAX_RANDOM).unwrap();
+    let top = ids.next_from_parts(10_000, MAX_RANDOM).unwrap();
     assert_eq!(top.random(), MAX_RANDOM);
-    // The same millisecond, and earlier ones, again and again.
+    // The same millisecond, and earlier ones (up to 10 seconds earlier;
+    // a clock further behind is another matter, see L32), again and
+    // again.
     for _ in 0..3 {
-        for millis in [1_000u64, 999, 0] {
+        for millis in [10_000u64, 9_999, 0] {
             let error = ids.next_from_parts(millis, 5).unwrap_err();
             assert_eq!(error.code(), "xbase.ulid.exhausted");
             assert_eq!(error.kind(), ErrorKind::Exhausted);
@@ -789,11 +887,11 @@ fn full_random_bits_are_an_error_and_the_state_stays() {
     // Once the clock has passed the stored time the next call works,
     // with the new time and the given value: the state was not moved by
     // the failures.
-    let id = ids.next_from_parts(1_001, 5).unwrap();
-    assert_eq!(id, Ulid::from_parts(1_001, 5).unwrap());
+    let id = ids.next_from_parts(10_001, 5).unwrap();
+    assert_eq!(id, Ulid::from_parts(10_001, 5).unwrap());
     assert!(id > top);
-    let id = ids.next_from_parts(1_001, 0).unwrap();
-    assert_eq!(id, Ulid::from_parts(1_001, 6).unwrap());
+    let id = ids.next_from_parts(10_001, 0).unwrap();
+    assert_eq!(id, Ulid::from_parts(10_001, 6).unwrap());
 
     // Reached by counting up, not only by a given value.
     let mut ids = UlidGenerator::new();
@@ -819,8 +917,53 @@ fn full_random_bits_are_an_error_and_the_state_stays() {
         code(ids.next_from_parts(MAX_MILLIS, 0)),
         "xbase.ulid.exhausted"
     );
-    assert_eq!(code(ids.next_from_parts(0, 0)), "xbase.ulid.exhausted");
     assert_eq!(code(ids.next_from_parts(1 << 48, 0)), "xbase.clock.too_far");
+}
+
+#[test]
+fn a_generator_at_the_largest_time_and_random_value() {
+    // L33 (a new item; see docs/plan/catalogue-additions.md. The
+    // edge-case audit proposed it as "L26", a number the wave 2 fix
+    // round had already used.)
+    // `next_from_parts(2^48 - 1, 2^80 - 1)` gives `Ulid::MAX`. After it
+    // every call with a time up to 10 seconds below is `exhausted` and
+    // leaves the state as it was. (The audit found "for any later
+    // time, for ever"; finding S4 of the security review changed that:
+    // a time more than 10 seconds below is a corrected clock and starts
+    // the generator again.)
+    let mut ids = UlidGenerator::new();
+    assert_eq!(
+        ids.next_from_parts(MAX_MILLIS, MAX_RANDOM).unwrap(),
+        Ulid::MAX
+    );
+    let state = format!("{ids:?}");
+    for _ in 0..3 {
+        for time in [
+            MAX_MILLIS,
+            MAX_MILLIS - 1,
+            MAX_MILLIS - 9_999,
+            MAX_MILLIS - 10_000,
+        ] {
+            for random in [0u128, 1, 77, MAX_RANDOM] {
+                let error = ids.next_from_parts(time, random).unwrap_err();
+                assert_eq!(error.code(), "xbase.ulid.exhausted");
+                assert_eq!(error.kind(), ErrorKind::Exhausted);
+                assert_eq!(format!("{ids:?}"), state);
+            }
+        }
+        // The argument checks still come first.
+        assert_eq!(code(ids.next_from_parts(1 << 48, 0)), "xbase.clock.too_far");
+        assert_eq!(
+            code(ids.next_from_parts(MAX_MILLIS, 1 << 80)),
+            "xbase.ulid.invalid_parts"
+        );
+        assert_eq!(format!("{ids:?}"), state);
+    }
+    // More than 10 seconds below: the generator starts again.
+    let id = ids.next_from_parts(MAX_MILLIS - 10_001, 5).unwrap();
+    assert_eq!(id, Ulid::from_parts(MAX_MILLIS - 10_001, 5).unwrap());
+    let id = ids.next_from_parts(MAX_MILLIS - 10_001, 0).unwrap();
+    assert_eq!(id.random(), 6);
 }
 
 #[test]

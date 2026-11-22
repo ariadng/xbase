@@ -1691,6 +1691,7 @@ fn uuid_generators(rng: &mut Rng) {
             UuidV7Generator::default()
         };
         let mut last: Option<Uuid> = None;
+        let mut high = 0u64;
         for _ in 0..ROUNDS {
             let mut random = [0u8; 10];
             match rng.below(4) {
@@ -1698,9 +1699,21 @@ fn uuid_generators(rng: &mut Rng) {
                 1 => {}
                 _ => rng.fill(&mut random),
             }
-            if let Ok(id) = generator.next_from_parts(edge_u64(rng), random) {
-                if let Some(last) = last {
-                    assert!(id > last, "the generator went back");
+            let time = edge_u64(rng);
+            if let Ok(id) = generator.next_from_parts(time, random) {
+                // The order holds except across a time that is more
+                // than 10 seconds below the largest one given: that is
+                // a corrected clock, and the generator starts again.
+                match last {
+                    Some(_) if high.saturating_sub(time) > 10_000 => {
+                        assert_eq!(id.unix_millis(), i64::try_from(time).ok());
+                        high = time;
+                    }
+                    Some(last) => {
+                        assert!(id > last, "the generator went back");
+                        high = high.max(time);
+                    }
+                    None => high = time,
                 }
                 last = Some(id);
             }
@@ -1712,7 +1725,16 @@ fn uuid_generators(rng: &mut Rng) {
     for _ in 0..5_000 {
         let _ = generator.next_from_parts((1 << 48) - 1, [0xFF; 10]);
     }
-    assert!(generator.next_from_parts(0, [0; 10]).is_err());
+    // Full for every time up to 10 seconds below; a time further below
+    // is a corrected clock and starts the generator again (finding S4
+    // of the security review: it used to be full for ever).
+    assert!(generator.next_from_parts((1 << 48) - 1, [0; 10]).is_err());
+    assert!(
+        generator
+            .next_from_parts((1 << 48) - 1 - 10_000, [0; 10])
+            .is_err()
+    );
+    assert!(generator.next_from_parts(0, [0; 10]).is_ok());
     let _ = generator.next();
 }
 
@@ -1830,10 +1852,22 @@ fn ulid_generators(rng: &mut Rng) {
             UlidGenerator::default()
         };
         let mut last: Option<Ulid> = None;
+        let mut high = 0u64;
         for _ in 0..ROUNDS {
-            if let Ok(id) = generator.next_from_parts(edge_u64(rng), edge_u128(rng)) {
-                if let Some(last) = last {
-                    assert!(id > last, "the generator went back");
+            let time = edge_u64(rng);
+            if let Ok(id) = generator.next_from_parts(time, edge_u128(rng)) {
+                // As for the UUID generator: the order holds except
+                // across a corrected clock.
+                match last {
+                    Some(_) if high.saturating_sub(time) > 10_000 => {
+                        assert_eq!(id.unix_millis(), time);
+                        high = time;
+                    }
+                    Some(last) => {
+                        assert!(id > last, "the generator went back");
+                        high = high.max(time);
+                    }
+                    None => high = time,
                 }
                 last = Some(id);
             }
@@ -1844,7 +1878,14 @@ fn ulid_generators(rng: &mut Rng) {
     let mut generator = UlidGenerator::new();
     let _ = generator.next_from_parts((1 << 48) - 1, (1 << 80) - 1);
     assert!(generator.next_from_parts((1 << 48) - 1, 0).is_err());
-    assert!(generator.next_from_parts(0, 0).is_err());
+    assert!(
+        generator
+            .next_from_parts((1 << 48) - 1 - 10_000, 0)
+            .is_err()
+    );
+    // More than 10 seconds below: a corrected clock (finding S4 of the
+    // security review).
+    assert!(generator.next_from_parts(0, 0).is_ok());
     let _ = generator.next();
 }
 
