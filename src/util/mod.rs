@@ -3,9 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Small helpers shared by the whole crate. Nothing here is public.
-#![allow(dead_code)] // SKELETON: remove when every package has landed
 
-use crate::error::{Error, Result, codes};
+use crate::error::{Error, codes};
 
 pub(crate) mod alloc;
 pub(crate) mod alphabet;
@@ -13,15 +12,6 @@ pub(crate) mod civil;
 pub(crate) mod clock;
 pub(crate) mod codec;
 pub(crate) mod escape;
-
-/// The body of a function that is not written yet:
-/// `Err(Error::internal("xbase.internal", "not implemented"))`.
-///
-/// `tools/check.sh` counts the calls of this function. The count must be
-/// zero at release.
-pub(crate) fn stub<T>() -> Result<T> {
-    Err(Error::internal(codes::INTERNAL, "not implemented"))
-}
 
 /// The error for a state that should not be reachable. Use it where other
 /// code would panic. `what` says which check failed, in plain words.
@@ -39,14 +29,6 @@ pub(crate) fn u64_from_usize(value: usize) -> u64 {
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
-
-    #[test]
-    fn stub_is_an_internal_error() {
-        let error = stub::<u8>().unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Internal);
-        assert_eq!(error.code(), "xbase.internal");
-        assert_eq!(error.message(), "not implemented");
-    }
 
     #[test]
     fn internal_keeps_the_text() {

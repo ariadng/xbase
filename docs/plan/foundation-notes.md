@@ -26,7 +26,7 @@ Notes from package F0 for the agents that build on it. Read this after `PLAN.md`
 
 Private fields of `Hex`, `Base64`, `Base32`, `UuidV7Generator`, `UlidGenerator`, `TextSink`, `JsonSink`, `MemorySink`, `LineOptions` and `Redact` are placeholders. Their owners may change them. Public names, signatures, derives and trait impls are frozen.
 
-Stub files carry `#![allow(dead_code, unused_variables)] // SKELETON` at the top. **Remove that line when you write the file.** `limits.rs` and `util/mod.rs` carry one too (`dead_code` only), because nothing uses most of their items yet; the orchestrator removes those two when every package has landed. A `SKELETON` line left over is a failure with `--release`.
+(Historical: every stub is written and every `SKELETON` line is gone; `util::stub()` was removed with the last one.) Stub files carried `#![allow(dead_code, unused_variables)] // SKELETON` at the top. **Remove that line when you write the file.** `limits.rs` and `util/mod.rs` carry one too (`dead_code` only), because nothing uses most of their items yet; the orchestrator removes those two when every package has landed. A `SKELETON` line left over is a failure with `--release`.
 
 Stubbed items have a doc comment but no example. The owner adds a tested example to each public item (definition of done, item 6).
 
@@ -37,19 +37,30 @@ bash tools/check.sh              # everything; about 25 seconds
 bash tools/check.sh --no-cargo   # the rule checks only; about 1 second
 bash tools/check.sh --verbose    # also lists stubs per file and every catalogue ID without a test
 bash tools/check.sh --release    # stubs, SKELETON lines and unnamed catalogue IDs fail; runs the self-test
-bash tools/check-selftest.sh -v  # 140 cases; about 70 seconds
+bash tools/check-selftest.sh -v  # 213 cases at the time of writing; several minutes
 ```
 
 Day to day the last line must be `check.sh: all checks passed`. Stubs, `SKELETON` lines and catalogue items of other packages are `info` lines, not failures.
 
 ### Rules of the script that you will meet
 
-- **Words are matched in strings too.** These words fail anywhere in library code (outside comments and test modules): `unsafe`, `unwrap`, `expect`, `panic`, `todo`, `unimplemented`, `unreachable`, `assert` (and `debug_assert`, `_eq`, `_ne`), `process`, `exit`, `abort`, `include`, `env`, `print`, `println`, `eprint`, `eprintln`, `dbg`, `sleep`, `static mut`, `RandomState`, `DefaultHasher`, `net`, `Instant`. So an error message cannot say "the process" or "not expected"; reword it. `unwrap_or`, `unwrap_or_default`, `expected` and the like are fine (word borders). Doc comments are comments: examples may use any word.
-- **Words allowed in one place:** `fs` only in `random/os_unix.rs`; `SystemTime` only in `util/clock.rs`, `util/civil.rs` and `log/`; the word `now` only in `util/clock.rs` and `log/`; `catch_unwind` and `AssertUnwindSafe` only in `log/guard.rs`; `black_box` only in `ct.rs` and `secret.rs`; `stderr`, `stdout` only in `log/text.rs` and `log/json.rs` (in `log/global.rs` exactly `TextSink::stderr()`, `JsonSink::stderr()` and the two `stdout()` forms are let through).
+This list was brought up to date after the fix rounds (review findings C1 to C15 of [`../review/wave1-errors-logging.md`](../review/wave1-errors-logging.md)). The self-test has 213 cases at the time of writing.
+
+- **Words are matched in strings too.** These words fail anywhere in library code (outside comments and test modules): `unsafe`, `unwrap`, `expect`, `panic`, `todo`, `unimplemented`, `unreachable`, `assert` (and `debug_assert`, `_eq`, `_ne`), `process`, `exit`, `abort`, `include`, `env`, `option_env`, `stdin`, `print`, `println`, `eprint`, `eprintln`, `dbg`, `sleep`, `park`, `park_timeout`, `wait_timeout`, `wait_timeout_while`, `yield_now`, `handle_alloc_error`, `static mut`, `RandomState`, `DefaultHasher`, `HashMap`, `HashSet`, `BuildHasher`, `BuildHasherDefault`, `hasher`, `build_hasher`, `net`, `Instant`. So an error message cannot say "the process" or "not expected"; reword it. `unwrap_or`, `unwrap_or_default`, `expected` and the like are fine (word borders). Doc comments are comments: examples may use any word.
+- **Words allowed in one place:** `fs`, `Path`, `PathBuf`, `exists`, `try_exists`, `metadata`, `symlink_metadata`, `read_dir`, `read_link`, `canonicalize`, `is_file`, `is_dir`, `is_symlink` only in `random/os_unix.rs`; `SystemTime`, `UNIX_EPOCH` and `elapsed` only in `util/clock.rs`, `util/civil.rs` and `log/`; the word `now` only in `util/clock.rs` and `log/`; `catch_unwind` and `AssertUnwindSafe` only in `log/guard.rs`; `black_box` only in `ct.rs` and `secret.rs`; `stderr`, `stdout` only in `log/text.rs` and `log/json.rs` (in `log/global.rs` exactly `TextSink::stderr()`, `JsonSink::stderr()` and the two `stdout()` forms are let through). The ID fix round adds one more: the single line `std::process::id()` in `uuid/v7.rs`.
+- **No block comments** (`/* */`) in library code, and no `#[path]` attribute or `path = "..."`.
+- **Strings:** a string literal may run over a line end, but no line inside it may start like a `//` comment or like `#[cfg`, and no string may still be open where the library code of a file ends.
+- **Attributes:** no `$` in or right after an attribute's `#`; no `#` at the end of a line; no macro variable on a line with `allow(`, `expect(`, `warn(`, `deny(`, `forbid(` or `cfg_attr(`.
+- **`#[cfg(...)]`:** only `unix`, `not(unix)`, `any(not(unix), test)`, `all(target_family = "wasm", target_os = "unknown")` and its `not(...)`, each alone on its line. A new condition is added to the list in the script. `cfg!(...)` as an expression is not on the list: both of its branches are compiled on every target.
+- **`src/lib.rs`** may hold only inner attributes, `mod`, `pub use` and the `VERSION` line (and its doc comments).
+- **`Cargo.toml`:** `[package]` and `[lib]` only; bare keys from a list in the script (`exclude` is on it, `include` is not); values that are one plain string, a boolean or a list of plain strings; no backslash anywhere; `[lib] path` is `"src/lib.rs"`.
+- **Files:** no `.rs` file outside `src/`, `tests/`, `tools/`; no `src/main.rs`, no `src/bin`; no cargo, clippy, rustfmt or toolchain configuration file.
 - **Layering is a hard failure.** Layers as the script has them: `error`, `limits`, `util` 0; `ct`, `padding` 1; `secret` 2; `hex`, `base64`, `base32` 3; `random`, `log` 4; `uuid` 5; `ulid` 6. A file may name `crate::x` only when `x` is its own module or on a lower layer. Nothing outside `src/log/` may name `crate::log`.
 - **Write crate paths so the script can read them:** `use crate::error::{Error, Result};` is fine. Refused: `use crate::{error, util};`, `crate::*`, `crate ::`, `use crate as x`, a path broken after `crate::`, `super::` in a file directly under `src/` or in a `mod.rs` (inside `src/uuid/parse.rs`, `super::Uuid` is fine), `super::super`, `extern crate`, `xbase::` as a path, and the word `crate` in a string.
 - **Test modules:** `#[cfg(test)]` alone on a line at column 0, a blank line before it, `mod tests {` right after it, the closing `}` at column 0, nothing after it. No `rustfmt::skip`.
 - **Clippy allowances:** every `#[allow(clippy::...)]` in library code must be in `tools/clippy-allow.txt` with path and count. The list has two entries (section 4). Use `checked_*`, `wrapping_*`, `saturating_*`, `get()`, `try_from`, `div_euclid`, `rem_euclid` and array patterns (`let [a, b] = x.to_le_bytes();`) and you will not need more.
+- **Clippy runs for four targets:** the host with `--all-targets`, and the library alone for `x86_64-pc-windows-msvc`, `aarch64-apple-darwin` and `wasm32-unknown-unknown`, each with warnings denied. So code behind a `#[cfg]` is linted too.
+- **The doc step** hands `RUSTDOCFLAGS="-D warnings"` to cargo with `env`.
 - **Licence header:** the three lines and a blank fourth line, on every `.rs` file in `src/`, `tests/`, `tools/`.
 - **Catalogue IDs:** a test names an item with a comment that **starts** with the ID: `// B8`, `// B8, B9`, `// B8 and B9`, `// B8: trailing bits`. An ID later in a comment (`// see B8`) does not count, and neither does one after a string on the same line. Put the comment on its own line inside the test.
 

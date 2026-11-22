@@ -187,34 +187,9 @@ pub(crate) fn write_text_escaped(out: &mut impl fmt::Write, s: &str) -> fmt::Res
     write_escaped(out, s, Form::Text)
 }
 
-/// Writes `s` escaped for the inside of a JSON string.
-pub(crate) fn write_json_escaped(out: &mut impl fmt::Write, s: &str) -> fmt::Result {
-    write_escaped(out, s, Form::Json)
-}
-
-/// A writer that escapes everything written through it. Use it to print a
-/// `Display` or `Debug` value that is not trusted:
-/// `write!(escaped(out, Form::Text), "{value}")`.
-pub(crate) struct Escaped<'a, W: fmt::Write> {
-    out: &'a mut W,
-    form: Form,
-}
-
-/// Wraps `out` in a writer that escapes in the given form.
-pub(crate) fn escaped<W: fmt::Write>(out: &mut W, form: Form) -> Escaped<'_, W> {
-    Escaped { out, form }
-}
-
-impl<W: fmt::Write> fmt::Write for Escaped<'_, W> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        write_escaped(self.out, s, self.form)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fmt::Write as _;
 
     const FORMS: [Form; 3] = [Form::Plain, Form::Text, Form::Json];
 
@@ -509,26 +484,6 @@ mod tests {
     }
 
     #[test]
-    fn the_adapter_escapes_what_display_writes() {
-        struct Hostile;
-        impl fmt::Display for Hostile {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a\n")?;
-                f.write_str("\u{1b}\"")
-            }
-        }
-        let mut out = String::new();
-        write!(escaped(&mut out, Form::Text), "{Hostile}").unwrap();
-        assert_eq!(out, "a\\n\\u{1b}\\\"");
-        let mut out = String::new();
-        write!(escaped(&mut out, Form::Json), "{Hostile}").unwrap();
-        assert_eq!(out, "a\\n\\u001b\\\"");
-        let mut out = String::new();
-        write!(escaped(&mut out, Form::Plain), "{Hostile}").unwrap();
-        assert_eq!(out, "a\\n\\u{1b}\"");
-    }
-
-    #[test]
     fn a_failing_writer_gives_an_error_not_a_panic() {
         struct Full;
         impl fmt::Write for Full {
@@ -537,7 +492,7 @@ mod tests {
             }
         }
         assert!(write_text_escaped(&mut Full, "abc").is_err());
-        assert!(write_json_escaped(&mut Full, "\n").is_err());
+        assert!(write_escaped(&mut Full, "\n", Form::Json).is_err());
         assert!(write_plain_escaped(&mut Full, "").is_ok());
     }
 }

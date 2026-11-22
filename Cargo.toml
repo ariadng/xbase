@@ -9,6 +9,9 @@ repository = "https://github.com/ariadng/xbase"
 homepage = "https://github.com/ariadng/xbase"
 documentation = "https://docs.rs/xbase"
 readme = "README.md"
+keywords = ["error", "logging", "uuid", "ulid", "base64"]
+categories = ["encoding", "rust-patterns", "development-tools::debugging"]
+exclude = ["/tests", "/tools", "/.gitignore"]
 
 [lib]
 name = "xbase"
