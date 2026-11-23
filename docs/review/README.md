@@ -123,3 +123,18 @@ Measured on the final tree, Linux x86-64:
 | Entries in the list of lint allowances | 2 (the method name `next` on the two generators) |
 
 What differs from the plan, and why, is in [`../plan/deviations.md`](../plan/deviations.md).
+
+## 8. The orchestrator's final review
+
+After the last fix round was merged, the orchestrator read every line of library code outside the test modules (about 5 800 lines without comments, all 46 files under `src/`), in this order: the random source, `ct`, the log guard, both ID generators, `Secret`; the helpers, the three codecs and the rest of `random`; errors, UUID and ULID; the escaper, the log module and the line writer.
+
+What was looked for: a path that returns random bytes without the two checks of the device; a buffer left filled after an error; a branch or a table lookup on a data byte in a codec; arithmetic that can wrap into a wrong length; a lock held while code of the caller runs outside the log guard; a recursion whose depth an input sets; a place where input bytes reach an error text or a log line without the escaper; a decoder that takes two texts for one value.
+
+**Result: no finding.** Nothing was changed in the code after this read.
+
+Two checks were added to what the rounds above did:
+
+- The escape set was compared with the Unicode 15.1 tables that come with Python: every control, format, line separator, paragraph separator and space separator character except U+0020 is in the set (see section 6).
+- A real `fork` run of the final ULID step (500 rounds, both generators) was written as a scratch program outside the repository. The permission rules of the build environment refused to run it, because it needs `unsafe` to call `fork`. The entry in section 6 stands as it is: the final step is tested on copied states only.
+
+The full release check (`bash tools/check.sh --release`) was run on the merged tree and ended with `check.sh: all checks passed`; the suite ran 1 127 tests with 0 failures.
