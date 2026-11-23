@@ -102,7 +102,7 @@ No record claims any of these. They are listed in the changelog, in `../security
 | **Memory after a wipe, in full.** | One test reads a wiped buffer through `/proc/self/mem` (Linux); the security review read the process memory after drops at every optimisation level. Registers, swap and core dumps cannot be checked this way. |
 | **A program whose standard descriptors are closed and that is not started by the Rust runtime** (a library loaded by a C program). | A Rust program in that state was run and is a test. |
 | **Lines longer than `PIPE_BUF` mixing between two programs.** | Not reproduced; it follows from how pipes work. |
-| **The escape set against the Unicode data files.** | The four copies of the set are compared with each other for every scalar value. The ranges were written from the Unicode 16.0 lists, without the network. |
+| **The escape set against the Unicode data files.** | The four copies of the set are compared with each other for every scalar value. The ranges were written from the Unicode 16.0 lists, without the network. In the orchestrator's final review the set was compared with the Unicode 15.1 tables of Python: every control, format and separator character except the plain space is in it. The 16.0 data files were not used. |
 | **43 catalogue items** were judged strong by the audit by reading, not by a change to the code. | They have tests with assertions. |
 | **Clippy on Rust 1.85.0.** | Clippy runs on the current toolchain and reads `rust-version`; the 1.85.0 toolchain builds and runs the tests. |
 | **One ULID test value** (`01ARYZ6S41` for the time 1 469 918 176 385) is computed, not compared with the reference implementation. | |
