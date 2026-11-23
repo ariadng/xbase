@@ -1,6 +1,6 @@
 # Final fixes: the security review and the edge-case audit
 
-Fix agent for the findings of [`../security-review.md`](../security-review.md) (S1 to S6) and [`edge-case-audit.md`](edge-case-audit.md) (D1 to D7, the weak tests, the changes no test saw, the missing tests), with the rulings of the orchestrator. Date: 2026-11-22. Branch `wp/ff`.
+Fix agent for the findings of [`../security-review.md`](../security-review.md) (S1 to S6) and [`edge-case-audit.md`](edge-case-audit.md) (D1 to D7, the weak tests, the changes no test saw, the missing tests), with the rulings of the orchestrator. Dates: 2026-11-22 and 23. Branch `wp/ff`.
 
 Each change is closed by a test that fails on the old code and passes on the new. For most of them this was shown by a run: the fix was taken out again (or the audit's own change was put in), the named test was run and seen to fail, and the file was restored. Section 8 lists those runs.
 
