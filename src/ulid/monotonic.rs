@@ -9,18 +9,40 @@
 //! plus 1. When the 80 random bits are full the call fails and the state
 //! stays as it was.
 //!
+//! # A clock that was wrong
+//!
+//! "A clock that went back" has a bound (finding S4 of the security
+//! review). A clock that reads up to 10 seconds behind the largest
+//! reading seen is a clock that stepped back: the last ULID plus 1. A
+//! clock that reads **more than 10 seconds** behind it is a clock that
+//! was wrong and has been set right: the generator starts again from
+//! that reading and the 80 fresh random bits of the call. **The order
+//! of ULIDs holds except across such a correction.** Without this rule,
+//! one reading far in the future would turn every later ULID of the
+//! program into "the one before plus 1", with no fresh random bit, for
+//! as long as the real clock is behind, which can be years.
+//!
+//! # After a `fork`
+//!
 //! One more rule, for [`Ulid::monotonic`] and [`UlidGenerator::next`]
 //! only: the state remembers the ID of the running program that used it
 //! last. When a call finds another ID, the state is a copy that a `fork`
 //! made, and "the last ULID plus 1" would be the same value in the
-//! parent and in the child. The call then starts again as a first call:
-//! the time of the clock and the random bits of that call.
+//! parent and in the child. The call then takes the step that the UUID
+//! version 7 generator takes: the time moves 1 millisecond past the
+//! copied time (or to the clock, when that is later), with the 80 fresh
+//! random bits of the call. So the first ULID of a child is above every
+//! ULID made before the `fork`, and parent and child do not share it.
+//! At the last millisecond a ULID can hold (the year 10889) there is no
+//! later one: there the child keeps that time and takes the fresh
+//! random bits, and its first ULID can be below the ones before.
 
 use std::sync::{Mutex, PoisonError};
 
 use super::{RANDOM_MASK, Ulid, check_random, fresh_random};
 use crate::error::{Error, ErrorKind, Result, codes};
-use crate::util::clock::{check_millis, unix_millis};
+use crate::limits::ID_CLOCK_BACK_MILLIS;
+use crate::util::clock::{MAX_UNIX_MILLIS, check_millis, unix_millis};
 use crate::uuid::program_id;
 
 /// The state behind [`Ulid::monotonic`], one for the whole program.
@@ -28,27 +50,49 @@ static SHARED: Mutex<UlidGenerator> = Mutex::new(UlidGenerator::new());
 
 impl Ulid {
     /// A new ULID that is above every one this function gave before in
-    /// this program, across all threads.
+    /// this program, across all threads, except across a correction of
+    /// the clock by more than 10 seconds backwards (see below).
     ///
-    /// Inside one millisecond, and when the clock went back, the new ID
-    /// is the last one plus 1, as the ULID spec says. **So the next ID
-    /// can be worked out from the last.** Use [`Ulid::new`] when that
-    /// matters, and never use either as a secret.
+    /// Inside one millisecond, and when the clock went back by up to 10
+    /// seconds, the new ID is the last one plus 1, as the ULID spec
+    /// says. **So the next ID can be worked out from the last.** Use
+    /// [`Ulid::new`] when that matters, and never use either as a
+    /// secret.
     ///
     /// The order holds inside one running program. Two programs, or the
     /// same program after a restart, do not share the state.
+    ///
+    /// # When the clock was wrong
+    ///
+    /// A clock that reads more than 10 seconds behind the largest
+    /// reading this function has seen is taken as a clock that was wrong
+    /// and has been set right. The generator starts again from that
+    /// reading and 80 fresh random bits. The IDs made from then on are
+    /// **below** the ones made while the clock was ahead; among
+    /// themselves they go up again. So one wrong reading of the clock,
+    /// far ahead, does not turn every later ID of the program into "the
+    /// one before plus 1".
     ///
     /// # After a `fork`
     ///
     /// The child of a `fork` gets a copy of the state, and "the last ID
     /// plus 1" would be the same ID in the parent and in the child. So
     /// the state remembers which running program used it last, and the
-    /// first call in the child starts again: the time of the clock and
-    /// 80 fresh random bits, as on a first call. **The order is promised
-    /// inside one running program only**: the first ID of the child is
-    /// above the IDs made before the `fork` when the clock has moved on
-    /// by then, and otherwise it need not be. After that first call the
-    /// IDs of the child go up again.
+    /// first call in the child does not count on: it moves the time 1
+    /// millisecond past the copied time (or to the clock, when that is
+    /// later) and takes 80 fresh random bits. **So the first ID of the
+    /// child is above every ID made before the `fork`**, and the IDs of
+    /// the child go up from there. Between the parent and the child
+    /// nothing is promised but that their IDs differ in the random
+    /// bits. (At the last millisecond a ULID can hold, in the year
+    /// 10889, the time cannot move on; there the first ID of a child
+    /// has that time and fresh random bits and can be below.)
+    ///
+    /// The check goes by the process ID. It cannot see a child that was
+    /// given the very ID its parent had: the first program of a new ID
+    /// space whose parent was the first of its own, or an ID that came
+    /// round again. Make the first ID of such a child with
+    /// [`Ulid::new`].
     ///
     /// **Do not `fork` a program with several threads while another
     /// thread may be making an ID.** That thread can hold the lock of
@@ -130,7 +174,8 @@ fn shared_next(
 ///
 /// A `fork` copies a generator like all other memory. [`next`] notes the
 /// ID of the running program in the generator, and when it finds itself
-/// in another program it starts again as on a first call; see
+/// in another program it does not count on: it moves the time 1
+/// millisecond past the copied time and takes fresh random bits; see
 /// [`Ulid::monotonic`]. [`next_from_parts`] does not look at where it
 /// runs: the time and the random value are the caller's, and so is the
 /// care after a `fork`. In the same millisecond, parent and child get
@@ -158,6 +203,9 @@ pub struct UlidGenerator {
     last_millis: u64,
     last_random: u128,
     started: bool,
+    /// The largest clock reading given so far, or the reading that
+    /// started the generator again after a correction of the clock.
+    clock_high: u64,
     /// The ID of the running program at the last ULID that `next` or
     /// `Ulid::monotonic` made. `None` until then; `next_from_parts`
     /// leaves it alone.
@@ -182,19 +230,23 @@ impl UlidGenerator {
             last_millis: 0,
             last_random: 0,
             started: false,
+            clock_high: 0,
             user: None,
         }
     }
 
     /// The next ULID, from the system clock and the random source of the
-    /// operating system. Each one is above the one before.
+    /// operating system. Each one is above the one before, except across
+    /// a correction of the clock by more than 10 seconds backwards (see
+    /// [`Ulid::monotonic`]).
     ///
     /// # Errors
     ///
     /// As [`Ulid::monotonic`]. No error changes the state.
     ///
-    /// After a `fork` the first call in the child starts again from the
-    /// clock and fresh random bits, as described at [`Ulid::monotonic`].
+    /// After a `fork` the first call in the child moves the time 1
+    /// millisecond past the copied time and takes fresh random bits, as
+    /// described at [`Ulid::monotonic`].
     ///
     /// # Examples
     ///
@@ -220,13 +272,21 @@ impl UlidGenerator {
     }
 
     /// The next ULID, from a time and a random value the caller gives.
-    /// Each one is above the one before, also when the time goes back.
+    /// Each one is above the one before, also when the time goes back
+    /// by up to 10 seconds.
     ///
     /// - The first call, and every call with a time above the time of
     ///   the last ULID: that time and `random` as given.
     /// - A time equal to or below the time of the last ULID: the last
     ///   ULID plus 1. `random` is checked but not used. The time part
     ///   never changes by this step.
+    /// - **A time more than 10 seconds below the largest time this
+    ///   generator was ever given** is taken as a clock that was wrong
+    ///   and has been set right: that time and `random` as given, as on
+    ///   a first call. The ULID is then below the ones before it. This
+    ///   is the one case in which the order does not hold. It is the
+    ///   same rule as in [`Ulid::monotonic`], because this is the same
+    ///   state step with the caller's clock.
     ///
     /// This function looks at nothing but its arguments and the ULIDs
     /// made before: not at the clock, not at the random source, and not
@@ -242,7 +302,8 @@ impl UlidGenerator {
     /// 2. `xbase.ulid.invalid_parts` when `random` is 2^80 or more.
     /// 3. `xbase.ulid.exhausted` when the last ULID plus 1 is asked for
     ///    and its random part is already 2^80 - 1. Calls work again with
-    ///    a time above the time of the last ULID.
+    ///    a time above the time of the last ULID, or more than 10
+    ///    seconds below the largest time given so far.
     ///
     /// # Examples
     ///
@@ -257,9 +318,15 @@ impl UlidGenerator {
     /// let second = ids.next_from_parts(first.unix_millis(), 0)?;
     /// assert_eq!(second.to_string(), "01BX5ZZKBKACTAV9WEVGEMMVS0");
     ///
-    /// // The clock went back: the last time is kept.
-    /// let third = ids.next_from_parts(5, 0)?;
+    /// // The clock went back a little: the last time is kept.
+    /// let third = ids.next_from_parts(first.unix_millis() - 5, 0)?;
     /// assert_eq!(third.to_string(), "01BX5ZZKBKACTAV9WEVGEMMVS1");
+    ///
+    /// // More than 10 seconds back: the clock was wrong and was set
+    /// // right. The generator starts again from the new time.
+    /// let fourth = ids.next_from_parts(5, 0)?;
+    /// assert_eq!(fourth, Ulid::from_parts(5, 0)?);
+    /// assert!(fourth < first);
     ///
     /// // Full: an error, until the time moves on.
     /// let mut ids = UlidGenerator::new();
@@ -294,7 +361,10 @@ impl UlidGenerator {
     /// `user` is the ID of the running program, or `None` for a call
     /// with the caller's own time and random value. When it differs
     /// from the ID the state holds, the state was copied by a `fork`,
-    /// and the step is the one of a first call.
+    /// and the copied sequence is not counted on: the time moves 1
+    /// millisecond past the copied time, with the random bits of the
+    /// call. At the last millisecond that step does not exist; the time
+    /// stays and the random bits of the call are taken.
     fn step(&mut self, user: Option<u32>, unix_millis: u64, random: u128) -> Result<Ulid> {
         let millis = check_millis(u128::from(unix_millis))?;
         let random = check_random(random)?;
@@ -302,8 +372,18 @@ impl UlidGenerator {
             (Some(here), Some(there)) => here != there,
             _ => false,
         };
-        let (millis, random) = if !self.started || copied || millis > self.last_millis {
+        // More than ten seconds behind the largest reading seen: the
+        // clock was wrong and has been set right. See the top of the
+        // file.
+        let corrected =
+            self.started && self.clock_high.saturating_sub(millis) > ID_CLOCK_BACK_MILLIS;
+        let (time, random) = if !self.started || corrected || millis > self.last_millis {
             (millis, random)
+        } else if copied {
+            (
+                self.last_millis.saturating_add(1).min(MAX_UNIX_MILLIS),
+                random,
+            )
         } else if self.last_random >= RANDOM_MASK {
             return Err(Error::new(
                 ErrorKind::Exhausted,
@@ -315,8 +395,13 @@ impl UlidGenerator {
             // is not touched.
             (self.last_millis, self.last_random.wrapping_add(1))
         };
-        let ulid = Ulid::from_parts(millis, random)?;
-        self.last_millis = millis;
+        let ulid = Ulid::from_parts(time, random)?;
+        self.clock_high = if corrected || !self.started {
+            millis
+        } else {
+            self.clock_high.max(millis)
+        };
+        self.last_millis = time;
         self.last_random = random;
         self.started = true;
         if user.is_some() {
@@ -371,6 +456,7 @@ mod tests {
             last_millis: generator.last_millis,
             last_random: generator.last_random,
             started: generator.started,
+            clock_high: generator.clock_high,
             user: generator.user,
         }
     }
@@ -610,14 +696,18 @@ mod tests {
         let in_other = other
             .next_with(Ok(33), || OTHER_CHILD, || Ok(1_000))
             .unwrap();
-        // The parent counts on. Each child starts again with its own
-        // random bits.
+        // The parent counts on. Each child moves 1 millisecond past the
+        // copied time, with its own random bits: above every ID made
+        // before the fork (the ruling after the wave 2 fix round; the
+        // first fix started again from the clock, and the first ID of a
+        // child could be below).
         assert_eq!(in_parent.to_u128(), plus_one);
-        assert_eq!(in_child, Ulid::from_parts(1_000, 22).unwrap());
-        assert_eq!(in_other, Ulid::from_parts(1_000, 33).unwrap());
+        assert_eq!(in_child, Ulid::from_parts(1_001, 22).unwrap());
+        assert_eq!(in_other, Ulid::from_parts(1_001, 33).unwrap());
         assert_ne!(in_child.to_u128(), plus_one);
         assert_ne!(in_other.to_u128(), plus_one);
-        assert_eq!(state(&child), (1_000, 22, true, Some(CHILD)));
+        assert!(in_child > before && in_other > before);
+        assert_eq!(state(&child), (1_001, 22, true, Some(CHILD)));
 
         // From then on each side counts for itself.
         let next = child.next_with(Ok(99), || CHILD, || Ok(1_000)).unwrap();
@@ -627,20 +717,62 @@ mod tests {
     }
 
     #[test]
-    fn a_child_starts_again_whatever_the_clock_says() {
+    fn a_child_is_above_the_copied_id_whatever_the_clock_says() {
         // L27
         // The window of the finding was as wide as a step back of the
         // clock: for every clock at or below the copied time the old
-        // code gave the copied ID plus 1.
-        for clock in [0, 1, 999, 1_000, 1_001, MAX_UNIX_MILLIS] {
+        // code gave the copied ID plus 1. Now the child's first ID has
+        // the copied time plus 1 millisecond, or the clock when that is
+        // later, and the random bits of the call.
+        let copied = 100_000u64;
+        for (clock, time) in [
+            (copied - 10_000, copied + 1),
+            (copied - 999, copied + 1),
+            (copied - 1, copied + 1),
+            (copied, copied + 1),
+            (copied + 1, copied + 1),
+            (copied + 2, copied + 2),
+            (MAX_UNIX_MILLIS, MAX_UNIX_MILLIS),
+        ] {
             let mut parent = UlidGenerator::new();
-            let before = parent.next_with(Ok(500), || PARENT, || Ok(1_000)).unwrap();
+            let before = parent.next_with(Ok(500), || PARENT, || Ok(copied)).unwrap();
+            let mut child = forked(&parent);
+            let id = child.next_with(Ok(77), || CHILD, || Ok(clock)).unwrap();
+            assert_eq!(id, Ulid::from_parts(time, 77).unwrap(), "clock {clock}");
+            assert!(id > before, "clock {clock}");
+            assert_ne!(id.to_u128(), before.to_u128() + 1);
+            assert_eq!(state(&child), (time, 77, true, Some(CHILD)));
+            // From there the child counts on for itself.
+            let next = child.next_with(Ok(1), || CHILD, || Ok(clock)).unwrap();
+            assert_eq!(next.to_u128(), id.to_u128() + 1);
+        }
+        // A clock more than 10 seconds behind is a corrected clock, in a
+        // child as in a parent: the generator starts again from it.
+        for clock in [0, 1, copied - 10_001] {
+            let mut parent = UlidGenerator::new();
+            let before = parent.next_with(Ok(500), || PARENT, || Ok(copied)).unwrap();
             let mut child = forked(&parent);
             let id = child.next_with(Ok(77), || CHILD, || Ok(clock)).unwrap();
             assert_eq!(id, Ulid::from_parts(clock, 77).unwrap(), "clock {clock}");
-            assert_ne!(id.to_u128(), before.to_u128() + 1);
-            assert_eq!(state(&child), (clock, 77, true, Some(CHILD)));
+            assert!(id < before);
         }
+        // At the last millisecond there is no later one: the time
+        // stays, the random bits of the call are taken, and the ID is
+        // not the copied one plus 1.
+        let mut parent = UlidGenerator::new();
+        let before = parent
+            .next_with(Ok(500), || PARENT, || Ok(MAX_UNIX_MILLIS))
+            .unwrap();
+        let mut child = forked(&parent);
+        let id = child
+            .next_with(Ok(77), || CHILD, || Ok(MAX_UNIX_MILLIS))
+            .unwrap();
+        assert_eq!(id, Ulid::from_parts(MAX_UNIX_MILLIS, 77).unwrap());
+        assert_ne!(id.to_u128(), before.to_u128() + 1);
+        let in_parent = parent
+            .next_with(Ok(77), || PARENT, || Ok(MAX_UNIX_MILLIS))
+            .unwrap();
+        assert_eq!(in_parent.to_u128(), before.to_u128() + 1);
 
         // A full state is no error in the child: nothing is counted on.
         let mut parent = UlidGenerator::new();
@@ -653,7 +785,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), codes::ULID_EXHAUSTED);
         let id = child.next_with(Ok(5), || CHILD, || Ok(1_000)).unwrap();
-        assert_eq!(id, Ulid::from_parts(1_000, 5).unwrap());
+        assert_eq!(id, Ulid::from_parts(1_001, 5).unwrap());
 
         // The random value of the child is checked like any other, and
         // the error leaves the copy as it was.
@@ -667,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_state_of_a_child_starts_again() {
+    fn the_shared_state_of_a_child_moves_on() {
         // L27
         // The path of `Ulid::monotonic`: one state, used under one
         // program ID and then under another.
@@ -676,12 +808,14 @@ mod tests {
         let second = shared_next(&shared, Ok(1), || PARENT, || Ok(1_000)).unwrap();
         assert_eq!(second.to_u128(), before.to_u128() + 1);
         let in_child = shared_next(&shared, Ok(22), || CHILD, || Ok(1_000)).unwrap();
-        assert_eq!(in_child, Ulid::from_parts(1_000, 22).unwrap());
+        assert_eq!(in_child, Ulid::from_parts(1_001, 22).unwrap());
+        assert!(in_child > second);
         let next = shared_next(&shared, Ok(1), || CHILD, || Ok(999)).unwrap();
         assert_eq!(next.to_u128(), in_child.to_u128() + 1);
-        // A child of the child.
+        // A child of the child: one more millisecond.
         let deeper = shared_next(&shared, Ok(7), || OTHER_CHILD, || Ok(998)).unwrap();
-        assert_eq!(deeper, Ulid::from_parts(998, 7).unwrap());
+        assert_eq!(deeper, Ulid::from_parts(1_002, 7).unwrap());
+        assert!(deeper > next);
     }
 
     #[test]
@@ -689,7 +823,8 @@ mod tests {
         // L27
         // Many states, each copied into a child at a clock at or below
         // the copied time. The child never returns what the parent
-        // returns, and never the copied ID plus 1.
+        // returns, and never the copied ID plus 1; its ID has the copied
+        // time plus 1 millisecond and is above the parent's.
         let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
         let mut draw = || {
             seed ^= seed << 13;
@@ -720,7 +855,8 @@ mod tests {
             assert_eq!(in_parent.to_u128(), last.to_u128() + 1);
             assert_ne!(in_child, in_parent);
             assert_eq!(in_child.random(), child_random);
-            assert_eq!(in_child.unix_millis(), clock);
+            assert_eq!(in_child.unix_millis(), millis + 1);
+            assert!(in_child > last && in_child > in_parent);
         }
     }
 
@@ -740,7 +876,7 @@ mod tests {
         assert_eq!(state(&child), (1_000, 501, true, Some(PARENT)));
         // `next` in the child still sees that it is a child.
         let fresh = child.next_with(Ok(8), || CHILD, || Ok(1_000)).unwrap();
-        assert_eq!(fresh, Ulid::from_parts(1_000, 8).unwrap());
+        assert_eq!(fresh, Ulid::from_parts(1_001, 8).unwrap());
 
         // A state that only `next_from_parts` built has no note. The
         // first `next` counts on and writes one.
@@ -770,6 +906,7 @@ mod tests {
             last_millis: MAX_UNIX_MILLIS,
             last_random: 5,
             started: true,
+            clock_high: MAX_UNIX_MILLIS,
             user: Some(std::process::id() ^ 1),
         };
         let fresh = copied.next().unwrap();

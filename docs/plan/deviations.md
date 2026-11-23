@@ -1,6 +1,6 @@
 # Deviations from the plan and the proposal
 
-Every place where xbase 2026.11.0 differs from [`PLAN.md`](PLAN.md) and [`proposal.md`](proposal.md), with the reason. Collected by package H1 from [`foundation-notes.md`](foundation-notes.md) (section 4), the review and fix records in [`../review/`](../review/), and the tests.
+Every place where xbase 2026.11.0 differs from [`PLAN.md`](PLAN.md) and [`proposal.md`](proposal.md), with the reason. Collected by package H1 from [`foundation-notes.md`](foundation-notes.md) (section 4), the review and fix records in [`../review/`](../review/), and the tests. Section 12 was added by the final fix round, which also brought the earlier sections up to date; where a row was overtaken by a later one, it says so.
 
 The proposal is not edited after the fact: it stays what was proposed. Where this file and the proposal differ, the code is as this file says.
 
@@ -17,6 +17,7 @@ The proposal is not edited after the fact: it stays what was proposed. Where thi
 9. Caps
 10. Documents and tests
 11. The ID fix round
+12. The final fix round
 
 ---
 
@@ -66,11 +67,11 @@ Nothing of the API sketch (proposal section 3) was removed, and no signature of 
 | # | Proposal (5.7) | Now | Why |
 |---|---|---|---|
 | 25 | A cap on a message, a target or a value counts bytes before escaping | Counts the bytes the text takes in the line, **after escaping** | Finding B9: one control byte becomes six, so a few capped values could fill a line. For text that needs no escape nothing changes. |
-| 26 | The first field that does not fit is left out, and every field after it | Only the field that does not fit is left out; later fields are still tried. The last 64 bytes of a line stay free for `fields_dropped=N`. With the default value cap the first 20 fields always fit. | Finding B9: the sender of a request decided which audit fields were lost. |
-| 27 | Key redaction: the lower-cased key contains a word; `-`, `.` and space read as `_` | Key and word are lower-cased and `_`, `-`, `.` and spaces are **taken out**, then "contains" | Finding B11: `privateKey` was shown. Hides everything the old rule hid, and camel case and joined forms. |
+| 26 | The first field that does not fit is left out, and every field after it | Only the field that does not fit is set aside; later fields are still tried. The last 64 bytes of a line stay free for `fields_dropped=N`. With the default value cap the first 20 fields always fit. (What then happens to the field that was set aside: row 71.) | Finding B9: the sender of a request decided which audit fields were lost. |
+| 27 | Key redaction: the lower-cased key contains a word; `-`, `.` and space read as `_` | Key and word are lower-cased and `_`, `-`, `.` and spaces are **taken out**, then "contains". (Overtaken by row 72: everything but `a` to `z` and the digits is taken out.) | Finding B11: `privateKey` was shown. Hides everything the old rule hid, and camel case and joined forms. |
 | 28 | An `xbase::Error` in a line: its `Display` text | Its frames and message as stored, escaped once. In JSON the message reads back as it was given. | The `Display` text is already escaped; it was escaped twice. |
 | 29 | A converted std error in a line | The cause line that only repeats the message is left out | Finding B13. |
-| 30 | `write_all` completes the line | A loop of xbase's own; 1 024 interrupted writes in a row are a write error | Finding B5: a writer that always answers "interrupted" held the call for ever. |
+| 30 | `write_all` completes the line | A loop of xbase's own; an interrupted write is tried again 1 024 times, and the 1 025th interrupted write in a row is a write error (the count as row 74 fixed it) | Finding B5: a writer that always answers "interrupted" held the call for ever. |
 | 31 | What a sink returns is dropped after the guard | The error a sink returns, a panic payload, work that is not run, and a sink whose last handle xbase drops are all dropped inside the caught region | Finding B1 (critical): an error whose cause panics in `Drop` got out of the log call. |
 | 32 | The macros name `str` | `::core::primitive::str` | Finding B10: a caller with its own type named `str` broke every call. |
 | 33 | `LineOptions::clock`, no type given | `Option<fn() -> SystemTime>`, `None` by default; a sink prints the time of the record unless a clock was set | With a plain `fn` a sink could not tell "no clock set" from "the system clock". |
@@ -83,11 +84,11 @@ Nothing of the API sketch (proposal section 3) was removed, and no signature of 
 | # | Proposal (4.5, 4.6, 4.8) | Now | Why |
 |---|---|---|---|
 | 37 | One escaped form for error text | A third form of the escaper, "plain": the unsafe set and `\`, but not `"`. `Display`, `Debug`, the report and `echo` use it. Inside a quoted attribute value the text form is used. | An error such as `no field "name"` would print as `no field \"name\"`. A quote cannot break a line. |
-| 38 | The escape set of 5.7 | Wider: also U+00AD, U+034F, U+115F to U+1160, U+17B4 to U+17B5, U+180B to U+180F, U+2061 to U+2064, U+206A to U+206F, U+3164, U+FFA0 | Invisible characters the proposal missed (foundation note 6.6, finding B14). Deliberately not escaped: variation selectors, spaces, the other format characters, non-characters, private-use characters. |
+| 38 | The escape set of 5.7 | Wider: also U+00AD, U+034F, U+115F to U+1160, U+17B4 to U+17B5, U+180B to U+180F, U+2061 to U+2064, U+206A to U+206F, U+3164, U+FFA0. (Widened again by row 75, which also took in what this row left out on purpose.) | Invisible characters the proposal missed (foundation note 6.6, finding B14). |
 | 39 | Report line: `text [code, kind] key=value`, the text never quoted, keys as given | The text is put in quotes, with `"` and `\` escaped, when it holds `[`, `]` or `=` or begins with `"`. Attribute keys are cleaned to `A-Z a-z 0-9 _ . -`. Text attributes print as `key="value"`. A cause that is an `xbase::Error` prints with its code, kind and attributes. | Finding B6: the line could be forged from a message. |
 | 40 | A converted std error prints its text in the first line and again as `caused by:` | Printed once. The cause itself is unchanged (`source()`, `chain()`, `find_source`). A cause set by hand is always printed. | Finding B13. |
 | 41 | `to_string()` of the std error | Taken through a capped writer: an `Err` from its `Display` gives `<display failed>` after what was written; the text is cut at 8 192 bytes with `…<cut>` | Findings B2 and B3: a panic. |
-| 42 | No limit on how many causes are kept | At most 1 024 causes below one error; the deepest are dropped, down to the nearest 512, and counted; the report says `(N causes dropped)`. `Drop` of an error is a loop. | Finding B4: a stack overflow on drop. |
+| 42 | No limit on how many causes are kept | At most 1 024 causes below one error; the deepest are dropped, down to the nearest 512, and counted; the report says `(N causes dropped)`. `Drop` of an error is a loop. (Row 66 makes this hold for an error inside a wrapper of std.) | Finding B4: a stack overflow on drop. |
 | 43 | Empty context frames | Printed as they are (`": : m"`) | Pinned, not skipped: hiding an empty frame would hide a bug of the caller. |
 
 ## 6. Layers, files and the check script
@@ -100,7 +101,7 @@ Nothing of the API sketch (proposal section 3) was removed, and no signature of 
 | 47 | `net` nowhere | `std::net::AddrParseError` in `error/convert.rs`, and only that | Section 3.1 lists the conversion. |
 | 48 | `stderr`, `stdout` only in the two sink files | The four calls `TextSink::stderr()` and relatives are let through in `log/global.rs` | `log::init` must name them. |
 | 49 | Lint allowances: target an empty list | Two entries: `clippy::should_implement_trait` on `UuidV7Generator::next` and `UlidGenerator::next` | The name `next` is fixed by section 3; the lint wants an `Iterator`, which these are not. |
-| 50 | The check script of proposal 8.6 | More rules, from the fifteen ways around it that the review found: the manifest read against a list; no `.rs` file outside `src/`, `tests/`, `tools/`; `#[path]`; a reader of string literals; `option_env`, `stdin`, the file-system words, the hasher words, `park` and its relatives, `handle_alloc_error`; no attribute built by a macro; only five `#[cfg]` conditions; `src/lib.rs` holds declarations only; clippy for the three other targets | Review findings C1 to C15. The rules are listed in `foundation-notes.md`, section 2. |
+| 50 | The check script of proposal 8.6 | More rules, from the fifteen ways around it that the review found: the manifest read against a list; no `.rs` file outside `src/`, `tests/`, `tools/`; `#[path]`; a reader of string literals; `option_env`, `stdin`, the file-system words, the hasher words, `park` and its relatives, `handle_alloc_error`; no attribute built by a macro; only five `#[cfg]` conditions; `src/lib.rs` holds declarations only; clippy for the three other targets. (More in row 78.) | Review findings C1 to C15. The rules are listed in `foundation-notes.md`, section 2. |
 | 51 | "No module outside `log` names `crate::log`" | The same, and `src/lib.rs` is checked too | Finding C15. |
 | 52 | Not done | A word list for panicking std calls that clippy does not see (`remove`, `truncate`, `split_at`, `swap`, `step_by`, `pow` and others) | A suggestion of the review, not a finding. It needs reviewed exemptions in the files of several packages. The library uses three calls of this family, each behind a check a reviewer read. |
 
@@ -130,47 +131,31 @@ The catalogue (proposal section 7) is not edited. The tests keep their `// ID` c
 | G33 | The first field that does not fit takes every later field with it | Only that field is left out | 26 |
 | G36 | `write_all` completes the line | A loop with a cap on interrupted writes | 30 |
 
+Changed by the final fix round (section 12):
+
+| Item | Old rule | New rule | Row |
+|---|---|---|---|
+| E9, E10, E11, E27 | The cap of 1 024 causes and the drop without recursion hold for an error given to `with_source` directly | Also for an error inside `Box`, `Arc`, `Arc<dyn Error + Send + Sync>` and `io::Error`; `source()` then gives the `Error`, not the wrapper | 66 |
+| E17, E19, E29 | An `io::Error` that carries an error of xbase converts like any other `io::Error`, and stays in the chain | The inner error is the direct cause; the `io::Error` is not in the chain. What is printed did not change. | 67 |
+| E12, E31, G9, G16, G71 | The escape set of row 38; variation selectors, spaces and non-characters are written as they are; U+10FFFF passes | Every control, format and invisible character, the variation selectors, every space but U+0020, the non-characters and U+2800 are escaped | 75 |
+| C8 | "`=` is a bad character only while padding is forbidden; a caller who asks for padding by name gets the padding rules of the other alphabets" (a rule the tests had added) | Crockford never reads padding; `decode_padding` has no effect on the two Crockford presets | 70 |
+| R11 | `shuffle` makes one draw for each item | A slice of items that take no memory is returned after the check of the random source | 69 |
+| U8, U9, U12, U44 | A clock at or below the stored time keeps it, without limit; a full counter at the last millisecond is `exhausted` for ever | The same for a clock up to 10 seconds below the largest reading seen; a clock further below starts the generator again | 76 |
+| L13, L14, L16 | A clock at or below the stored time gives the last ULID plus 1, without limit; a full state is `exhausted` until the clock passes it | The same for a clock up to 10 seconds below the largest reading seen; a clock further below starts the generator again with the random value of the call | 76 |
+| L27 (an added item) | In the child of a `fork` the first call is a first call: the clock and fresh random bits | The copied time plus 1 ms, or the clock when that is later, and fresh random bits: above every ULID made before the `fork` | 77 |
+| U23 | A text of 36 bytes made of full-width digits is `invalid_char` | `invalid_format`: the hyphen rule comes first (U39). The catalogue's wording was wrong; the code did not change. | |
+| G27, G69 | `_`, `-`, `.` and spaces are taken out of a key | Everything but `a` to `z` and the digits; a key longer than 1 024 bytes is hidden without being read | 72, 73 |
+| G33, G34, G65 | A field that does not fit into its line is left out whole | It is set aside, the fields after it are written, and then it is written cut to the room that is left; it is lost only when not even its key and a cut mark fit, or when its value is never cut | 71 |
+| G35, G36, G37 | A writer that fails loses the record; nothing is said about a half line. After a writer that panicked the next record is written as it is. | A half line that the writer took stays; the next record begins with a line break. After a writer that panicked the next record begins with a line break, which gives an empty line when nothing was written. | 68 |
+| G36, G64 | 1 024 interrupted writes in a row are a write error (the 1 024th) | An interrupted write is tried again 1 024 times; the 1 025th in a row is the error, as for the random reader (R20) | 74 |
+
 Details left open by the catalogue and decided by the tests: E3, E5, E10 (rows 15 to 17). E12 names "a lone `"`" as input; it is not escaped in error text (row 37), and the required result of E12 speaks of control and direction characters only. S7 asks to read a wiped buffer back "through `resize`", which writes zeros itself; a unit test in `src/secret.rs` reads the whole buffer before anything is written again. G45 to G48 (the civil date) are unit tests in `src/util/civil.rs`, because that module is not public.
 
 ## 8. Catalogue items added
 
-Found while the library was built or reviewed. Each has a test that names it. None is in the proposal; the check script counts only the 231 items that are.
+Found while the library was built, reviewed or audited. Each has a test that names it. None is in the proposal, which is not edited. **The full list, with the input and the required result of each item, is [`catalogue-additions.md`](catalogue-additions.md):** 72 items (E25 to E36, S15, C16, R28 to R31, U39 to U53, L23 to L33, G56 to G83). `tools/check.sh` reads the IDs from the proposal and from that file, and counts all 303.
 
-| Item | Rule | Test |
-|---|---|---|
-| E25 | A std error whose `Display` returns an error converts without a panic: what was written, then `<display failed>`. The text is cut at 8 192 bytes with `…<cut>`. | `tests/error.rs` |
-| E26 | The report of an error whose cause's `Display` returns an error does not fail; the causes after it are printed. | `tests/error.rs` |
-| E27 | A chain built by 1 000 000 wraps: drop, clone, `Display`, report, `chain`, `root_cause`, `find_source` on a small stack. At most 1 024 causes are kept. | `tests/error.rs`, `src/error/mod.rs` |
-| E28 | The report cannot be forged: a text with `[`, `]`, `=` or a leading `"` is quoted; attribute keys are cleaned. | `tests/error.rs` |
-| E29 | A converted std error prints its text once; a cause set by hand is always printed. | `tests/error.rs` |
-| E30 | Empty context frames are printed as they are. | `tests/error.rs` |
-| E31 | The sweep of scalar values through `Display`, `Debug`, the report and `echo`. | `tests/log_sweep.rs` |
-| G56 | A constant, a static or a unit struct of the caller with a name the macros could use does not change what a macro does. | `tests/log_macros.rs` |
-| G57 | A raw field name gives the plain key: `r#type` is `type`. | `tests/log_macros.rs` |
-| G58 | While a scope is alive, the macros still do not evaluate what the logger of the thread would not write; a thread with no logger evaluates nothing. | `tests/log_global.rs`, `tests/log_macros.rs` |
-| G59 | A sink whose `Drop` fails does not reach the caller. | `tests/log_core.rs` |
-| G60 | A scope guard that is leaked (`mem::forget`) does no harm, also when its thread ends. | `tests/log_core.rs` |
-| G61 | A sink may call every function of the log module from inside `write`. | `tests/log_global.rs` |
-| G62 | The level of the program is the level of its logger. | `tests/log_global.rs` |
-| G63 | An error returned by a sink, a panic payload, and a sink itself, each with a `Drop` that panics: nothing gets out of any log path; `sink_panics` counts each once. | `tests/log_global.rs`, `src/log/guard.rs` |
-| G64 | A writer that always answers "interrupted": the call returns after 1 024 tries, counted as a write error. | `tests/log_caps.rs` |
-| G65 | Caps count escaped bytes; a field that does not fit is left out alone; with the default cap the first 20 fields always fit. | `tests/log_caps.rs`, `src/log/line.rs` |
-| G66 | `0.1f32` prints as `0.1` in both sinks. | `tests/log_text.rs`, `tests/log_json.rs` |
-| G67 | `Field::new("k", display(&x).into_value())` compiles in one expression. | `tests/log_text.rs`, `tests/log_json.rs` |
-| G68 | The macros compile in a module with its own `str`, `String`, `Option`, `Result`, primitive names, `format_args!`, `core`, `std`. | `tests/log_macros.rs` |
-| G69 | `privateKey`, `apiKey`, `sessionId` are hidden; the list of keys the default words do not hide is pinned. | `tests/log_redact.rs` |
-| G70 | An error of xbase in a line is escaped once; JSON reads back the stored message. | `tests/log_text.rs`, `tests/log_json.rs` |
-| G71 | The sweep of scalar values through every place of a text line and a JSON line. | `tests/log_sweep.rs` |
-| U39 | A multi-byte character that covers a hyphen place: the hyphen rule decides (`invalid_format`). | `tests/uuid.rs` |
-| U40 | The exact answers of `parse_lenient` for the combinations U24 does not name (braces around 32 digits, a wrong prefix, and others). | `tests/uuid.rs` |
-| U41 | `Display` with a precision cuts like a `str`. | `tests/uuid.rs` |
-| U42 | No error of the UUID module holds input. | `tests/uuid.rs` |
-| U43 | A failed call (also a clock error) leaves the generator as it was, before the first UUID and after it. | `tests/uuid_v7.rs` |
-| U44 | After a counter overflow the stored time is ahead of the clock; a clock at or below it counts up, only a clock above it starts a new millisecond. | `tests/uuid_v7.rs` |
-| U45 | Across threads, a call that began after another call had returned gives the larger UUID. | `tests/uuid_v7.rs` |
-| L23 | `Ulid::from_parts` with both parts too large: the time is checked first. | `tests/ulid.rs` |
-| L24 | A random value of 2^80 or more given to the generator is refused also when it would not be used, before the "full" check, and leaves the state alone. | `tests/ulid.rs` |
-| L25 | `Display` of a ULID honours width, fill and precision. | `tests/ulid.rs` |
+Two numbers were proposed twice. The edge-case audit named two new items "U46" and "L26" when the wave 2 fix round had already used U46 to U51 and L26 to L31; the audit's items are U52 and L33.
 
 Two gaps the foundation package named and that stay as they are: no item says what happens to `bad_code` when 16 attributes are then added (it takes one of the 16 places); and `Context` on a `Result` whose error already has 32 frames behaves as E5 (the same code path, no test of its own).
 
@@ -182,8 +167,10 @@ The table of plan 5.4 holds. Added to it, each a named constant in `src/limits.r
 |---|---|---|
 | Causes kept below one error | 1 024 (cut down to 512 when passed) | 42 |
 | Text taken from a foreign error | 8 192 bytes | 41 |
-| Interrupted writes of one log line retried in a row | 1 024 | 30 |
+| Interrupted writes of one log line retried in a row | 1 024 (the 1 025th in a row is the error; the same number and meaning as for the random device) | 30, 74 |
 | Random stack buffer of one call | 256 bytes | proposal 5.1, point 6 |
+| Bytes of a log key that the redaction check reads | 1 024 (a longer key is hidden without being read) | 73 |
+| How far behind the largest reading seen the clock of an ID generator may read and still be "a step back" | 10 000 ms | 76 |
 
 Not in `src/limits.rs`, but derived from its constants in `src/log/line.rs`: the target cap (row 34) and the 64 bytes kept free at the end of a line (row 26).
 
@@ -200,7 +187,7 @@ Every cap of the plan and every constant of `src/limits.rs` is used by the code 
 | 57 | Every public item has its own doc example | The 42 code constants share one example on `codes` | One example per constant would say nothing new. |
 | 58 | Unused helpers of the foundation | Removed: `util::stub`, `util::alphabet::select`, `util::escape::write_json_escaped`, `util::escape::escaped` and its type | Nothing called them once every package had landed; the compiler reported each as dead code. |
 | 59 | The property tests run 10 000 cases each | The four sweeps over all 65 536 two-byte texts for every option set, and the largest round trips, are `#[ignore]` and run by hand | About a minute each in a debug build. The default run has every one-byte text and about 40 kinds of two-byte text for every option set. |
-| 60 | A before-1970 and clock-limit test through real generation paths | Not in this package | The ID fix round owns the seam it needs. |
+| 60 | A before-1970 and clock-limit test through real generation paths | Done by the ID fix round, at its seam (`the_clock_at_its_limits`, L30) | |
 
 ## 11. The ID fix round
 
@@ -208,8 +195,40 @@ The fixes for the wave 2 review ([`../review/wave2-ids.md`](../review/wave2-ids.
 
 | # | Plan | After the fix | Why |
 |---|---|---|---|
-| 61 | Threat T9: "fork children differ in the random bits" | True for UUID v7 only. Both generator states now note the ID of the running program. In a child, the monotonic ULID starts again from the clock and fresh random bits; UUID v7 takes the step of a full counter. `next_from_parts` makes no check. | Finding C1 (critical): parent and child gave the same monotonic ULID. |
+| 61 | Threat T9: "fork children differ in the random bits" | True for UUID v7 only. Both generator states now note the ID of the running program. In a child, UUID v7 takes the step of a full counter. The monotonic ULID at first started again from the clock and fresh random bits; row 77 gave it the step of UUID v7. `next_from_parts` makes no check. | Finding C1 (critical): parent and child gave the same monotonic ULID. |
 | 62 | `process` nowhere in library code | One line, `std::process::id()`, in `src/uuid/v7.rs` | The check of row 61 needs it. |
 | 63 | `xbase.uuid.invalid_length` has no attribute | It has `length`, as the ULID error has; the wording of the two modules is the same | Finding C2. |
 | 64 | The docs of `token` said the call does not stop the program for any length | They say which error comes when, and that xbase cannot speak for a kernel that hands out more memory than it has | Finding C5. |
 | 65 | Catalogue | More added items (U46 and up, L26 and up) and changed rules for U19, U22 to U24, U26, L7, L13, L14, L16 | See that record. |
+
+## 12. The final fix round
+
+The fixes for the final security review ([`../security-review.md`](../security-review.md), findings S1 to S6) and the edge-case audit ([`../review/edge-case-audit.md`](../review/edge-case-audit.md), defects D1 to D7), with the orchestrator's rulings. The record, with the test behind each change, is [`../review/final-fixes.md`](../review/final-fixes.md).
+
+No public signature changed and none was added.
+
+| # | Plan or earlier state | Now | Why |
+|---|---|---|---|
+| 66 | `with_source` stores what it is given | An `Error` that comes as `Box<Error>`, `Arc<Error>` or `Arc<dyn Error + Send + Sync>`, or as the payload of a `std::io::Error`, is taken out of the wrapper and stored as a direct cause. An `Arc<Error>` that is held elsewhere gives a clone. `source()` of the result is the `Error`. Every other type is stored as given. | S1: behind such a wrapper the cap on causes did not count and the drop was recursive again; 3 000 levels overflowed a small stack. The limit that remains (any other wrapper type) is documented. |
+| 67 | `From<std::io::Error>` keeps the `io::Error` as the cause | When the payload is an `Error` of xbase, that error is taken out (`io::Error::downcast`) and is the cause; code, kind and message are as before, and the report and the log lines print as before. `find_source::<io::Error>()` finds nothing there; `find_source::<Error>()` finds the inner error. | S1: xbase's own conversion built the chains of row 66. |
+| 68 | A sink hands a line to its writer; an error loses the record | The sink remembers, under its lock, that the last write may have ended inside a line: some bytes taken and then an error, or a writer that panicked. The next write begins with a line break. A writer that failed before it took a byte leaves no trace. | S3 (major): the next record was glued to the half line, and promise 7 ("one record is one line") was broken. The promise now also says that no record shares a line with another. |
+| 69 | `shuffle`: one draw and one swap for each item | A slice of items that take no memory is returned after the check of the random source | D1: such a slice can hold `usize::MAX` items; the call did not return. |
+| 70 | `decode_padding` sets the padding rule of the decoder, for every alphabet | It has no effect on the two Crockford presets: their rule stays `Forbidden`, and `=` stays `invalid_char` | D7: Crockford's base32 has no padding. With `Optional` the codec read `M0======`; with `Required` it refused its own output. |
+| 71 | A field that does not fit into its line is left out whole (row 26) | Fields are written in two rounds. Round one is row 26. Round two writes the fields that were set aside, in their order, each cut to the room that is left, with the cut mark. A field is lost only when not even its key, two quotes and a mark fit, or when its value is of a kind that is never cut. A `Display` or `Debug` value of such a field is asked for its text twice. | D2: with the largest value cap a value of 65 450 bytes vanished with its key. The ruling asked for a cut. Cutting the field where it stands would have taken the room of later fields again (finding B9); the second round keeps both. |
+| 72 | Redaction folds a key by lower case and by taking out `_`, `-`, `.` and spaces (row 27) | Lower case, then every byte that is not `a` to `z` or `0` to `9` is taken out, in both sinks. A word added with `redact_keys` that has a letter outside ASCII is matched against a second folding that keeps such letters. | D5: the text sink printed `pass\tword`, `pass/word` and `pass:word` as `pass_word`, with the value in the open. Hiding more is the safe side. |
+| 73 | The redaction check reads the whole key (proposal: "the whole key decides") | At most 1 024 bytes of a key are read (`LOG_REDACT_KEY_BYTES`), into a buffer on the stack. **A key longer than that is hidden without being read.** | S2: the check walked a key of any length once per word, about 4 seconds for an 8 MB key. The ruling asked for a cap and for a longer key to be treated on its capped form; hiding it outright hides at least as much and reads less. |
+| 74 | Two limits of "1 024 interrupted calls" that differed by one | One constant, one meaning, in the log writer and in the random reader: 1 024 retries; the 1 025th interrupted call in a row is the error | D6. |
+| 75 | The escape set of row 38 | Every character that prints as nothing, or as a blank that is not U+0020, or that changes layout: all controls and format characters, the line and paragraph separators, every space separator but U+0020, every default-ignorable code point (the variation selectors among them), the non-characters, and U+2800. The ranges are those of Unicode 16.0 and are written out in `src/util/escape.rs`. | D4: two different values could look the same on a screen. The earlier ruling kept variation selectors for emoji; it was reversed: in a log line or an error text an escaped character harms nothing. A character of that kind added by a later Unicode version is not covered until the list is updated. |
+| 76 | "Clock going back: keep the last time" (plan section 3), without a bound | Each generator also keeps the largest clock reading it was given. A reading up to 10 seconds below that keeps the time (as before). A reading more than 10 seconds below it (`ID_CLOCK_BACK_MILLIS`) is a corrected clock: the generator starts again from that reading, with a fresh counter seed (UUID v7) or the 80 random bits of the call (ULID). `next_from_parts` follows the same rule, since it is the same state step with the caller's clock. The largest reading is kept apart from the time of the last ID, so a time that ran ahead through full counters never starts a generator again. | S4: one reading of the clock far ahead decided every later ID of the program, and could leave `Uuid::v7` returning `exhausted` for ever. **The order of IDs now holds except across a backward correction of the clock of more than 10 seconds.** |
+| 77 | In the child of a `fork`, the first monotonic ULID starts again from the clock (row 61) | The copied time plus 1 ms, or the clock when that is later, and fresh random bits: the step UUID v7 takes. At the last millisecond the time stays and the fresh bits are taken. | The ID fix round found the first ULID of a child below the IDs made before the `fork` in 112 of 300 real runs. The ruling asked for the order to be kept. |
+| 78 | The check script (row 50) | Also refused in library code: `backtrace`, `available_parallelism`, the thread module and `spawn`. The code of doc examples is read, hidden lines included, against a word list of its own. Tests: no socket, no write to the file system, no `unsafe`, a child program only in `tests/random.rs`. The catalogue is read from two files. 39 more self-test cases (265). | S6: a backtrace reads environment variables, `available_parallelism` opens files, and a hidden line of a doc example ran a program on the machine of whoever tested the crate. |
+| 79 | The documents on refused memory: "never a crash", "does not stop the program for any length" | "A size that overflows and a reservation that is refused are errors. The error value itself is allocated in the normal way; with no memory left at all, or under over-commit, the program can still be stopped by the system." | S5: the old sentences said more than the code can do. |
+| 80 | The file lists of the proposal | One more test file, `tests/log_fresh.rs`: one test in a program of its own, so that it runs in a process in which no logger was ever set. One more plan file, `catalogue-additions.md`. | Audit, G1: the start value of the fast level check could be changed without any test seeing it. The proposal may not be edited, so the added catalogue items have a file of their own. |
+| 81 | `{:?}` of `UuidV7Generator` and `UlidGenerator` | Shows one more private field, `clock_high` | Row 76. |
+| 82 | "No hidden inputs: no file is opened except the two random devices" | Unchanged for the library. Tests read `/proc/self/mem` (to see a wiped buffer) and `/dev/null`, and one test file starts itself again as a child program. | The audit's missing tests R29, R30 and S15 cannot be written otherwise in safe Rust. |
+
+Not done, with the reason:
+
+- **D3: a cause whose `Display` panics.** `report()`, `{:?}` and the conversion with `?` let the panic pass. Catching it needs `catch_unwind`, which the plan allows in one file only, the log guard. The rule stays: xbase never turns an `Err` into a panic; a panic raised inside foreign code is the caller's. The docs of `Error`, `report` and the conversions say so, and a test pins both sides (E32): the pass-through outside logging, and the catch inside a log call.
+- **A wrapper type that is not one of the four of row 66** (a wrapper of the caller's own, `Box<Box<Error>>`) is not unrolled. A generic parameter can be asked for a fixed list of types and no more.
+- **A real `fork` in the suite**, and a run of the final ULID step with a real `fork`. Safe Rust cannot call `fork`.

@@ -52,15 +52,47 @@
 //! an error can never start a new line or reorder what a reader sees.
 //! [`Error::message`] returns the stored text unchanged.
 //!
-//! Escaped are: the C0 and C1 controls and DEL; the line and paragraph
-//! separators; the direction controls; the zero-width and other invisible
-//! characters U+00AD, U+034F, U+115F, U+1160, U+17B4, U+17B5, U+180B to
-//! U+180F, U+200B to U+200D, U+2060 to U+2064, U+206A to U+206F, U+3164,
-//! U+FEFF, U+FFA0, U+FFF9 to U+FFFB; and the tag block. Variation
-//! selectors are **not** escaped, because emoji need them. Spaces of
-//! every kind, private-use characters and the remaining format characters
-//! are not escaped either; none of them can break a line or change the
-//! direction of text.
+//! # The escape set
+//!
+//! One rule serves error texts and log lines: **every character that
+//! prints as nothing, or as a blank that is not the plain space, or that
+//! changes the layout of the text around it, is escaped.** Rust's
+//! standard library has no tables of character categories, so the set
+//! is a fixed list of ranges, taken from **Unicode 16.0**:
+//!
+//! - the controls: U+0000 to U+001F, U+007F to U+009F;
+//! - the line and paragraph separators, U+2028 and U+2029;
+//! - the direction controls: U+061C, U+200E, U+200F, U+202A to U+202E,
+//!   U+2066 to U+2069;
+//! - the other format characters: U+00AD, U+0600 to U+0605, U+06DD,
+//!   U+070F, U+0890, U+0891, U+08E2, U+180E, U+200B to U+200D, U+2060
+//!   to U+2064, U+206A to U+206F, U+FEFF, U+FFF9 to U+FFFB, U+110BD,
+//!   U+110CD, U+13430 to U+1343F, U+1BCA0 to U+1BCA3, U+1D173 to
+//!   U+1D17A;
+//! - every space but the plain one: U+00A0, U+1680, U+2000 to U+200A,
+//!   U+202F, U+205F, U+3000;
+//! - the variation selectors: U+180B to U+180D, U+180F, U+FE00 to
+//!   U+FE0F, U+E0100 to U+E01EF;
+//! - other characters that print as nothing or as a blank: U+034F,
+//!   U+115F, U+1160, U+17B4, U+17B5, U+2065, U+2800, U+3164, U+FFA0,
+//!   U+FFF0 to U+FFF8;
+//! - the tag block and the reserved code points after it, U+E0000 to
+//!   U+E0FFF;
+//! - the non-characters: U+FDD0 to U+FDEF, and the last two code points
+//!   of every plane (U+FFFE, U+FFFF, U+1FFFE, ... U+10FFFF).
+//!
+//! An emoji that carries a variation selector or a joiner therefore
+//! shows an escape in an error text or a log line. That was decided on
+//! purpose: an escaped character in such a text harms nothing, and two
+//! different values must not look the same.
+//!
+//! **The limits of the list.** It is fixed in the code: a format or
+//! invisible character that a later version of Unicode adds is not
+//! escaped until the list is brought up to date. Not escaped, and so
+//! written as they are: private-use characters, code points that are
+//! not assigned and not named above, U+FFFC, combining marks, and
+//! letters that look like other letters. None of these can break a
+//! line or change the direction of text.
 //!
 //! # Foreign code inside an error
 //!
@@ -73,10 +105,16 @@
 //!   is put after it. The text of one foreign error is cut at 8 192
 //!   bytes, with `…<cut>` after it.
 //! - When such a `Display` or `Drop` **panics**, the panic passes through
-//!   the method of [`Error`] that called it (`{:?}`, [`Error::report`],
-//!   a conversion with `?`, dropping the error). xbase cannot stop a
-//!   panic raised inside code of the caller. Inside a log call it is
-//!   caught, like every panic there.
+//!   the method of [`Error`] that called it: `{:?}`, [`Error::report`],
+//!   a conversion with `?` (`From<std::io::Error>` takes the text of the
+//!   payload), dropping the error. The rule is: xbase never turns an
+//!   `Err` into a panic, and a panic raised inside code of the caller
+//!   belongs to the caller. xbase does not catch it there, because the
+//!   one place that catches panics is the log call. Inside a log call
+//!   it is caught, like every panic there: the record is lost and
+//!   counted in `log::stats().sink_panics`. `Display` of the [`Error`]
+//!   itself (`{}`, `to_string()`) prints no cause and so runs no foreign
+//!   code.
 //!
 //! # Long chains
 //!
@@ -90,10 +128,27 @@
 //! a part of the chain, that part cannot be changed and the cut is made
 //! above it.)
 //!
-//! A foreign error type that holds another error inside itself (also
-//! `std::io::Error::other(error)`) is dropped by its own code, one level
-//! of the stack per level of nesting. xbase can neither count nor unroll
-//! what is inside a foreign type.
+//! **Wrappers of the standard library.** An [`Error`] that is given to
+//! [`Error::with_source`] inside a `Box`, inside an `Arc`, as an
+//! `Arc<dyn std::error::Error + Send + Sync>`, or as the payload of a
+//! `std::io::Error` (`io::Error::other(error)`) is taken out of the
+//! wrapper and stored as a direct cause. The same is done when `?`
+//! converts such an `io::Error`. So the cap and the drop without
+//! recursion hold for chains built through these wrappers too. What a
+//! caller can see of it: `source()` of the result is the [`Error`], not
+//! the `Box`, the `Arc` or the `io::Error`. An `Arc<Error>` that is also
+//! held elsewhere is not taken apart; a clone of the error becomes the
+//! cause (a clone shares the causes below it).
+//!
+//! **The limit that remains.** Any other type that holds an error
+//! inside itself is dropped by its own code, one level of the stack per
+//! level of nesting: a wrapper type of your own, a wrapper around a
+//! wrapper (`Box<Box<Error>>`, `Box<Arc<Error>>`, an `Arc<dyn Error>`
+//! that holds a `Box<Error>`), and an [`Error`] that is not `Send +
+//! Sync`-erased in one of the four ways above. xbase can neither count
+//! nor unroll what is inside a type it does not know. Some thousands of
+//! levels of such nesting overflow a small stack when the chain is
+//! dropped.
 //!
 //! # Secrets
 //!
@@ -107,6 +162,7 @@
 //! chain is walked for at most 32 causes, and at most 1 024 causes are
 //! kept.
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::error::Error as StdError;
 use std::fmt;
@@ -210,6 +266,60 @@ type Cause = Arc<dyn StdError + Send + Sync + 'static>;
 fn own_error_mut(cause: &mut Cause) -> Option<&mut Error> {
     let cause: &mut (dyn StdError + Send + Sync + 'static) = Arc::get_mut(cause)?;
     cause.downcast_mut::<Error>()
+}
+
+/// Takes the value out of `slot` when its type is `T`.
+///
+/// This is how a generic value is looked at by type in safe Rust: the
+/// slot is seen as `dyn Any` and asked whether it is an `Option<T>`.
+fn take_as<E: 'static, T: 'static>(slot: &mut Option<E>) -> Option<T> {
+    let any: &mut dyn Any = slot;
+    any.downcast_mut::<Option<T>>().and_then(Option::take)
+}
+
+/// Makes the stored cause from what `with_source` was given.
+///
+/// An [`Error`] of this crate that comes inside one of the wrappers of
+/// the standard library is taken out of the wrapper and stored as a
+/// direct cause, so that the cap on the depth of a chain and the drop
+/// without recursion hold for it (finding S1 of the security review):
+///
+/// - `Box<Error>`: the error inside;
+/// - `Arc<Error>`: the error inside when nothing else holds the `Arc`,
+///   or else a clone of it (a clone shares the causes below it);
+/// - `Arc<dyn std::error::Error + Send + Sync>`: stored as it is, with
+///   no second `Arc` around it;
+/// - `std::io::Error` that carries an [`Error`]: converted as `?` would
+///   convert it, which takes the inner error out (see
+///   `error/convert.rs`).
+///
+/// Every other type is stored as it is given.
+fn into_cause<E>(source: E) -> Cause
+where
+    E: StdError + Send + Sync + 'static,
+{
+    let mut slot = Some(source);
+    if let Some(boxed) = take_as::<E, Box<Error>>(&mut slot) {
+        return Arc::new(*boxed);
+    }
+    if let Some(shared) = take_as::<E, Arc<Error>>(&mut slot) {
+        return Arc::new(Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone()));
+    }
+    if let Some(cause) = take_as::<E, Cause>(&mut slot) {
+        return cause;
+    }
+    if let Some(io) = take_as::<E, std::io::Error>(&mut slot) {
+        return if convert::carries_own_error(&io) {
+            Arc::new(Error::from(io))
+        } else {
+            Arc::new(io)
+        };
+    }
+    match slot {
+        Some(source) => Arc::new(source),
+        // Cannot happen: each branch above that empties the slot returns.
+        None => Arc::new(crate::util::internal("the cause of an error was lost")),
+    }
 }
 
 /// Lets go of the cause chain without recursion.
@@ -453,6 +563,12 @@ impl Error {
 
     /// Sets the cause of this error. A second call replaces the first.
     ///
+    /// An [`Error`] that comes inside a `Box`, an `Arc`, an `Arc<dyn
+    /// std::error::Error + Send + Sync>` or a `std::io::Error` is taken
+    /// out of the wrapper and becomes the direct cause; see "Long
+    /// chains" in the docs of [`crate::error`](mod@crate::error). Every other type is
+    /// stored as it is given.
+    ///
     /// At most 1 024 causes are kept below one error. When `source` is
     /// an [`Error`] that already has that many, its deepest causes are
     /// dropped, down to the nearest 512, and counted; the report then
@@ -469,15 +585,24 @@ impl Error {
     /// assert_eq!(error.source().map(|e| e.to_string()), Some("the disk is gone".to_string()));
     /// ```
     #[must_use]
-    pub fn with_source(mut self, source: impl StdError + Send + Sync + 'static) -> Error {
-        let mut source: Cause = Arc::new(source);
+    pub fn with_source(self, source: impl StdError + Send + Sync + 'static) -> Error {
+        self.with_cause(into_cause(source))
+    }
+
+    /// Stores a cause as it is given, and counts the causes below it.
+    fn with_cause(mut self, mut source: Cause) -> Error {
         let mut depth = 1u32;
         let mut dropped = 0u32;
-        // The handle was made on the line above, so nothing shares it.
         if let Some(cause) = own_error_mut(&mut source) {
+            // Nothing else holds this cause, so it can be changed.
             if cause.0.cause_depth >= MAX_CAUSE_DEPTH {
                 cause.trim_causes(CAUSE_DEPTH_AFTER_CUT);
             }
+            depth = cause.0.cause_depth.saturating_add(1);
+            dropped = cause.0.causes_dropped;
+        } else if let Some(cause) = source.downcast_ref::<Error>() {
+            // A cause that is shared (it came in as an `Arc` that
+            // someone else holds too) cannot be cut. It is counted.
             depth = cause.0.cause_depth.saturating_add(1);
             dropped = cause.0.causes_dropped;
         }
@@ -488,6 +613,12 @@ impl Error {
         self
     }
 
+    /// As [`with_source`](Error::with_source), for a cause that is
+    /// stored as it is, with no look inside it.
+    pub(crate) fn with_plain_source(self, source: impl StdError + Send + Sync + 'static) -> Error {
+        self.with_cause(Arc::new(source))
+    }
+
     /// As [`with_source`](Error::with_source), for a std error whose
     /// text is already the message of this error. Reports and log lines
     /// then print the text once.
@@ -495,7 +626,16 @@ impl Error {
         self,
         source: impl StdError + Send + Sync + 'static,
     ) -> Error {
-        let mut error = self.with_source(source);
+        let mut error = self.with_plain_source(source);
+        error.0.source_is_message = true;
+        error
+    }
+
+    /// As [`with_source_as_message`](Error::with_source_as_message),
+    /// for a cause that is an [`Error`]: it is counted and, when it is
+    /// too deep, cut, like every cause of that kind.
+    pub(crate) fn with_error_as_message(self, source: Error) -> Error {
+        let mut error = self.with_cause(Arc::new(source));
         error.0.source_is_message = true;
         error
     }
@@ -728,6 +868,12 @@ impl Error {
 
     /// The report: the same text as `{:?}`, as a value that prints with
     /// `{}`. Use it when a program prints its errors itself.
+    ///
+    /// Printing the report (and `{:?}`) runs the `Display` of every
+    /// cause that is not an [`Error`]. A `Display` that returns an error
+    /// gives `<display failed>`; a `Display` that **panics** is not
+    /// caught, and the panic passes through to the caller. See "Foreign
+    /// code inside an error" in the docs of [`crate::error`](mod@crate::error).
     ///
     /// # Examples
     ///

@@ -40,11 +40,30 @@
 //!   made inside the same millisecond are in random order.
 //! - [`Ulid::monotonic`] and [`UlidGenerator`] follow the monotonic rule
 //!   of the ULID spec: inside one millisecond, or when the clock went
-//!   back, the new ID is **the last one plus 1**. Each ID is above the
-//!   one before, across all threads. The price: **whoever sees one ID
-//!   knows the next one.** When the 80 random bits are full the call
-//!   fails with `xbase.ulid.exhausted`; it works again once the clock
-//!   has passed the time of the last ID.
+//!   back by up to 10 seconds, the new ID is **the last one plus 1**.
+//!   Each ID is above the one before, across all threads. The price:
+//!   **whoever sees one ID knows the next one.** When the 80 random
+//!   bits are full the call fails with `xbase.ulid.exhausted`; it works
+//!   again once the clock has passed the time of the last ID.
+//!
+//! # A clock that was wrong
+//!
+//! "When the clock went back" has a bound. A clock that reads **more
+//! than 10 seconds** behind the largest reading the generator has seen
+//! is taken as a clock that was wrong and has been set right: the
+//! generator starts again from that reading and 80 fresh random bits.
+//! The IDs made from then on are below the ones made while the clock
+//! was ahead; among themselves they go up again. **So the order of the
+//! monotonic form holds except across a correction of the clock by
+//! more than 10 seconds backwards.**
+//!
+//! Without this bound, one reading of a clock that is far ahead (a bad
+//! time source at boot, a virtual machine that resumes, a wrong setting
+//! that is corrected a second later) would make every later ID of the
+//! program "the one before plus 1", with no fresh random bit, for as
+//! long as the real clock is behind, which can be years. Within the 10
+//! seconds that is still what happens: in that span a monotonic ULID
+//! holds no new random bits.
 //!
 //! # Order, and what a `fork` does to it
 //!
@@ -56,9 +75,15 @@
 //! last ID plus 1" would be the same ID in the parent and in the child.
 //! So the state remembers which running program used it last. When
 //! [`Ulid::monotonic`] or [`UlidGenerator::next`] finds itself in
-//! another program, it starts again as on a first call: the time of the
-//! clock and 80 fresh random bits. That first ID of the child is above
-//! the IDs made before the `fork` only when the clock has moved on.
+//! another program, it does not count on. It takes the step that the
+//! UUID version 7 generator takes: the time moves 1 millisecond past
+//! the copied time (or to the clock, when that is later), with 80 fresh
+//! random bits. **So the first ID of the child is above every ID made
+//! before the `fork`.** Between the parent and the child nothing is
+//! promised but that their IDs differ in the random bits. (At the last
+//! millisecond a ULID can hold, in the year 10889, the time cannot move
+//! on; there the first ID of a child has that time and fresh random
+//! bits, and can be below.)
 //! [`UlidGenerator::next_from_parts`] does not make this check: its
 //! time and random value are the caller's.
 //!

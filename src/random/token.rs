@@ -31,12 +31,14 @@ use crate::secret::Wipe;
 /// string can be, and `xbase.alloc.failed` when the memory for `bytes`
 /// bytes is refused. Both are found before the random source is asked.
 ///
-/// xbase itself never stops the program over a length. It cannot speak
-/// for the operating system: where the system hands out more memory
-/// than it has (Linux with overcommit, or a container with a memory
-/// limit), a very large request can be granted and the program be
-/// killed later, when the memory is written. Do not pass a length that
-/// comes from outside without a limit of your own.
+/// What holds, exactly: a size that overflows and a reservation that
+/// the allocator refuses come back as these errors. With no memory left
+/// at all (not even for the small error value), or on a system that
+/// hands out more memory than it has (Linux with overcommit, a
+/// container with a memory limit), the program can still be stopped by
+/// the system: there a very large request is granted and the program
+/// is killed later, when the memory is written. Do not pass a length
+/// that comes from outside without a limit of your own.
 ///
 /// # Examples
 ///

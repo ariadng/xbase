@@ -44,16 +44,30 @@
 //! every UUID.
 //!
 //! - **Inside one running program, each UUID from [`Uuid::v7`] is above
-//!   every one made before it**, on every thread. A [`UuidV7Generator`]
-//!   promises the same for the UUIDs it made itself.
+//!   every one made before it**, on every thread, **except across a
+//!   correction of the clock by more than 10 seconds backwards** (the
+//!   next point but one). A [`UuidV7Generator`] promises the same for
+//!   the UUIDs it made itself.
 //! - **The time in the UUID can differ from the clock.** When the system
-//!   clock steps back, the generator keeps the last time it used and
-//!   goes on counting, so the time in the UUID stays behind until the
-//!   clock has caught up. When more UUIDs are asked for in one
-//!   millisecond than the counter has room for (2 049 at least), the
-//!   time in the UUID moves one millisecond ahead of the clock. Nothing
-//!   waits and nothing fails. A program that wants the true time more
-//!   than the order uses [`Uuid::v7_from_parts`].
+//!   clock steps back by up to 10 seconds, the generator keeps the last
+//!   time it used and goes on counting, so the time in the UUID does
+//!   not go back; it is the clock again once the clock has caught up.
+//!   When more UUIDs are asked for in one millisecond than the counter
+//!   has room for (2 049 at least), the time in the UUID moves one
+//!   millisecond ahead of the clock. Nothing waits and nothing fails. A
+//!   program that wants the true time more than the order uses
+//!   [`Uuid::v7_from_parts`].
+//! - **A clock that was wrong does not decide the UUIDs for good.** A
+//!   clock that reads more than 10 seconds behind the largest reading
+//!   the generator has seen is taken as a clock that was wrong and has
+//!   been set right. The generator starts again from that reading, with
+//!   a fresh counter. The UUIDs made from then on are below the ones
+//!   made while the clock was ahead; among themselves they go up again.
+//!   So one reading far in the future (a bad time source at boot, a
+//!   virtual machine that resumes, a wrong setting that is corrected)
+//!   changes the UUIDs only until the clock is right again. The same
+//!   rule ends the state "the counter is full at the last millisecond a
+//!   UUID can hold".
 //! - **Nothing is promised across programs.** Two programs can make
 //!   UUIDs with the same time and counter; the 62 random bits keep them
 //!   apart. Their UUIDs are ordered by the millisecond only.

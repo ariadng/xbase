@@ -6,21 +6,47 @@
 //!
 //! RFC 9562 section 6.2, method 1: a counter of fixed length in the 12
 //! bits after the version. The step, with `last` and `counter` as the
-//! state and `seed` as 11 random bits:
+//! state, `high` as the largest clock reading seen, and `seed` as 11
+//! random bits:
 //!
 //! ```text
 //! time = clock()?                          // Err before 1970 or past 2^48 - 1
 //! if first call or time > last  { last = time; counter = seed }
+//! else if high - time > 10 s    { last = time; counter = seed }   // the clock was corrected
 //! else if counter < 0xFFF       { counter += 1 }
 //! else if last == 2^48 - 1      { return Err(exhausted) }
 //! else                          { last += 1; counter = seed }
+//! high = time on a correction, else max(high, time)
 //! ```
 //!
-//! Every path that returns `Ok` gives a pair (`last`, `counter`) above
-//! the pair before it, and the pair is the top 64 bits of the UUID apart
-//! from the fixed version bits. So each UUID is above the one before,
-//! whatever the 62 random bits behind it are. Every path that returns
-//! `Err` leaves the state as it was.
+//! Every path that returns `Ok`, but the second, gives a pair (`last`,
+//! `counter`) above the pair before it, and the pair is the top 64 bits
+//! of the UUID apart from the fixed version bits. So each UUID is above
+//! the one before, whatever the 62 random bits behind it are. Every path
+//! that returns `Err` leaves the state as it was.
+//!
+//! # A clock that was wrong
+//!
+//! The second path is there so that one wrong reading of the clock is
+//! not kept for good (finding S4 of the security review). A clock that
+//! reads a little behind the largest reading seen (up to 10 seconds) is
+//! a clock that stepped back: the time of the last UUID is kept and the
+//! counter goes up. A clock that reads **more than 10 seconds** behind
+//! the largest reading seen is a clock that was wrong and has been set
+//! right: the generator starts again from that reading, with a fresh
+//! counter. **The order of UUIDs holds except across such a correction**:
+//! the UUIDs made after it are below the ones made while the clock was
+//! ahead. Without this rule, one reading far in the future would set
+//! the time of every later UUID until the program ends, and a reading at
+//! the last millisecond would leave the generator returning
+//! `xbase.uuid.exhausted` for ever.
+//!
+//! "The largest reading seen" is kept apart from the time of the last
+//! UUID on purpose. The time of the last UUID runs ahead of the clock
+//! when a counter is full; that is not a wrong clock and never starts
+//! the generator again.
+//!
+//! # After a `fork`
 //!
 //! One more rule, for [`Uuid::v7`] and [`UuidV7Generator::next`] only:
 //! the state remembers the ID of the running program that used it last.
@@ -35,6 +61,7 @@ use std::sync::{Mutex, PoisonError};
 
 use super::Uuid;
 use crate::error::{Error, ErrorKind, Result, codes};
+use crate::limits::ID_CLOCK_BACK_MILLIS;
 use crate::random;
 use crate::util::clock::{self, MAX_UNIX_MILLIS};
 
@@ -71,11 +98,24 @@ impl Uuid {
     /// milliseconds, a 12-bit counter and 62 fresh random bits.
     ///
     /// **Each UUID is above every UUID this function returned before, on
-    /// any thread of this program.** The price is that the time inside
-    /// can differ from the clock: it stays behind after the clock stepped
-    /// back, and it runs ahead when more UUIDs are made in one
-    /// millisecond than the counter has room for. Nothing is promised
-    /// between two programs. See the [module documentation](crate::uuid).
+    /// any thread of this program, except across a correction of the
+    /// clock by more than 10 seconds backwards** (see below). The price
+    /// is that the time inside can differ from the clock: it does not go
+    /// back when the clock steps back by up to 10 seconds, and it runs
+    /// ahead when more UUIDs are made in one millisecond than the
+    /// counter has room for. Nothing is promised between two programs.
+    /// See the [module documentation](crate::uuid).
+    ///
+    /// # When the clock was wrong
+    ///
+    /// A clock that reads more than 10 seconds behind the largest
+    /// reading this function has seen is taken as a clock that was wrong
+    /// and has been set right. The generator starts again from that
+    /// reading, with a fresh counter. The UUIDs made from then on are
+    /// **below** the ones made while the clock was ahead; among
+    /// themselves they go up again. So one wrong reading of the clock,
+    /// far ahead, changes the UUIDs only until the clock is right again,
+    /// and not for the rest of the program's life.
     ///
     /// The random bytes are read before the lock on the shared state is
     /// taken; the lock is held for the clock reading and a few integer
@@ -110,7 +150,8 @@ impl Uuid {
     /// - `xbase.clock.before_epoch`, `xbase.clock.too_far`: the system
     ///   clock is before 1970 or past 2^48 - 1 milliseconds.
     /// - `xbase.uuid.exhausted`: the counter is full and the time in use
-    ///   is 2^48 - 1.
+    ///   is 2^48 - 1. Calls work again once the clock reads more than 10
+    ///   seconds below that.
     ///
     /// A call that fails changes nothing: the next UUID is still above
     /// all earlier ones.
@@ -193,8 +234,9 @@ pub(super) const fn compose(millis: u64, rand_a: u16, rand_b: [u8; 8]) -> Uuid {
 /// clock and random bytes through
 /// [`next_from_parts`](UuidV7Generator::next_from_parts).
 ///
-/// Each UUID from one generator is above the ones it made before. Two
-/// generators know nothing of each other.
+/// Each UUID from one generator is above the ones it made before, except
+/// across a correction of the clock by more than 10 seconds backwards
+/// (see [`Uuid::v7`]). Two generators know nothing of each other.
 ///
 /// # After a `fork`
 ///
@@ -218,9 +260,14 @@ pub(super) const fn compose(millis: u64, rand_a: u16, rand_b: [u8; 8]) -> Uuid {
 /// let first = generator.next_from_parts(1_645_557_742_000, [1; 10])?;
 /// let second = generator.next_from_parts(1_645_557_742_000, [2; 10])?;
 /// // The clock steps back: the time of the last UUID is kept.
-/// let third = generator.next_from_parts(1_645_557_000_000, [3; 10])?;
+/// let third = generator.next_from_parts(1_645_557_741_000, [3; 10])?;
 /// assert!(first < second && second < third);
 /// assert_eq!(third.unix_millis(), Some(1_645_557_742_000));
+/// // More than 10 seconds back: the clock was wrong and was set right.
+/// // The generator starts again from the new time.
+/// let fourth = generator.next_from_parts(1_645_557_000_000, [4; 10])?;
+/// assert!(fourth < first);
+/// assert_eq!(fourth.unix_millis(), Some(1_645_557_000_000));
 /// # Ok::<(), xbase::Error>(())
 /// ```
 #[derive(Debug)]
@@ -231,6 +278,9 @@ pub struct UuidV7Generator {
     counter: u16,
     /// False until the first UUID was made.
     started: bool,
+    /// The largest clock reading given so far, or the reading that
+    /// started the generator again after a correction of the clock.
+    clock_high: u64,
     /// The ID of the running program at the last UUID that `next` or
     /// `Uuid::v7` made. `None` until then; `next_from_parts` leaves it
     /// alone.
@@ -255,12 +305,15 @@ impl UuidV7Generator {
             last_millis: 0,
             counter: 0,
             started: false,
+            clock_high: 0,
             user: None,
         }
     }
 
     /// The next UUID, from the system clock and the random source of the
-    /// operating system. Each one is above the one before.
+    /// operating system. Each one is above the one before, except across
+    /// a correction of the clock by more than 10 seconds backwards (see
+    /// [`Uuid::v7`]).
     ///
     /// # Errors
     ///
@@ -292,7 +345,7 @@ impl UuidV7Generator {
 
     /// The next UUID, from a time in milliseconds since 1970 and ten
     /// random bytes the caller gives. Each one is above the one before,
-    /// also when the time goes back.
+    /// also when the time goes back by up to 10 seconds.
     ///
     /// - A time above the time of the last UUID starts a new millisecond:
     ///   the counter is set to the low 11 bits of the first two bytes of
@@ -300,6 +353,14 @@ impl UuidV7Generator {
     /// - A time equal to it or below it keeps the time of the last UUID
     ///   and adds 1 to the counter. The first two bytes of `random` are
     ///   not used.
+    /// - **A time more than 10 seconds below the largest time this
+    ///   generator was ever given** is taken as a clock that was wrong
+    ///   and has been set right: the generator starts again from that
+    ///   time, with the counter set as for a new millisecond. The UUID is
+    ///   then below the ones before it. This is the one case in which
+    ///   the order does not hold. It is the same rule as in
+    ///   [`Uuid::v7`], because this is the same state step with the
+    ///   caller's clock.
     /// - When the counter is full (`0xFFF`), the time moves 1 millisecond
     ///   past the time of the last UUID and the counter is set as for a
     ///   new millisecond.
@@ -372,7 +433,12 @@ impl UuidV7Generator {
             (Some(here), Some(there)) => here != there,
             _ => false,
         };
-        let (time, counter) = if !self.started || millis > self.last_millis {
+        // More than ten seconds behind the largest reading seen: the
+        // clock was wrong and has been set right. See the top of the
+        // file.
+        let corrected =
+            self.started && self.clock_high.saturating_sub(millis) > ID_CLOCK_BACK_MILLIS;
+        let (time, counter) = if !self.started || corrected || millis > self.last_millis {
             (millis, seed)
         } else if copied && self.last_millis < MAX_UNIX_MILLIS {
             (self.last_millis.saturating_add(1), seed)
@@ -389,6 +455,11 @@ impl UuidV7Generator {
         };
         self.last_millis = time;
         self.counter = counter;
+        self.clock_high = if corrected || !self.started {
+            millis
+        } else {
+            self.clock_high.max(millis)
+        };
         self.started = true;
         if user.is_some() {
             self.user = user;
@@ -622,6 +693,7 @@ mod tests {
             last_millis: generator.last_millis,
             counter: generator.counter,
             started: generator.started,
+            clock_high: generator.clock_high,
             user: generator.user,
         }
     }
@@ -727,11 +799,19 @@ mod tests {
             .unwrap();
         let mut child = forked(&parent);
         let id = child
-            .next_with(Ok(seeded(0x004, 2)), || CHILD, || Ok(5))
+            .next_with(Ok(seeded(0x004, 2)), || CHILD, || Ok(MAX_UNIX_MILLIS - 5))
             .unwrap();
         assert_eq!((time_of(id), counter_of(id)), (MAX_UNIX_MILLIS, 0x7FF));
         assert!(id > before);
         assert_eq!(state(&child), (MAX_UNIX_MILLIS, 0x7FF, true, Some(CHILD)));
+        // A clock more than 10 seconds behind is a corrected clock, in a
+        // child as in a parent: the generator starts again from it.
+        let mut child = forked(&parent);
+        let id = child
+            .next_with(Ok(seeded(0x004, 2)), || CHILD, || Ok(5))
+            .unwrap();
+        assert_eq!((time_of(id), counter_of(id)), (5, 0x004));
+        assert!(id < before);
 
         // A full counter there is the same error as in the parent, and
         // the copy stays as it was.
@@ -739,6 +819,7 @@ mod tests {
             last_millis: MAX_UNIX_MILLIS,
             counter: COUNTER_MAX,
             started: true,
+            clock_high: 0,
             user: Some(PARENT),
         };
         let before = state(&full);
@@ -812,6 +893,9 @@ mod tests {
             last_millis: ahead,
             counter: 0x123,
             started: true,
+            // The time ran ahead by full counters; the clock itself was
+            // never read that high.
+            clock_high: 0,
             user: Some(std::process::id() ^ 1),
         };
         let fresh = copied.next().unwrap();

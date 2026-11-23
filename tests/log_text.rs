@@ -606,6 +606,20 @@ fn keys_are_cleaned_and_cut() {
     assert_eq!(fields_of(&[Field::new("a:b/c@d+e", v())]), "a_b_c_d_e=1");
     assert_eq!(fields_of(&[Field::new("a\"b\\c\nd", v())]), "a_b_c_d=1");
     assert_eq!(fields_of(&[Field::new(" ", v())]), "_=1");
+    // The exact length, at the cap and around it, and for a key that
+    // is renamed: the number is inside the 64 bytes. (The edge-case
+    // audit found that a cap of 65 on a renamed key passed this test.)
+    for length in [63usize, 64, 65, 100] {
+        let key = "k".repeat(length);
+        let rest = fields_of(&[Field::new(&key, v()), Field::new(&key, v())]);
+        let (first, second) = rest.split_once(' ').unwrap();
+        let first = first.strip_suffix("=1").unwrap();
+        let second = second.strip_suffix("=1").unwrap();
+        assert_eq!(first.len(), length.min(64), "{length}");
+        assert_eq!(first, "k".repeat(length.min(64)));
+        assert_eq!(second.len(), (length + 2).min(64), "{length}");
+        assert_eq!(second, format!("{}_2", "k".repeat(length.min(62))));
+    }
 }
 
 #[test]
@@ -715,8 +729,13 @@ fn text_outside_the_basic_plane_is_passed_through() {
         line,
         "INFO  t \"done \u{1f600}\" mood=\"\u{1f600}\u{1f512}\"\n"
     );
-    let line = text(&"é中", &[Field::new("k", "\u{10000}\u{10ffff}".to_value())]);
-    assert_eq!(line, "INFO  t \"é中\" k=\"\u{10000}\u{10ffff}\"\n");
+    // U+10FFFD is the last character that is not a non-character.
+    let line = text(&"é中", &[Field::new("k", "\u{10000}\u{10fffd}".to_value())]);
+    assert_eq!(line, "INFO  t \"é中\" k=\"\u{10000}\u{10fffd}\"\n");
+    // The non-characters after it are escaped (defect D4 of the
+    // edge-case audit).
+    let line = text(&"m", &[Field::new("k", "\u{10fffe}\u{10ffff}".to_value())]);
+    assert_eq!(line, "INFO  t \"m\" k=\"\\u{10fffe}\\u{10ffff}\"\n");
 }
 
 // ---------------------------------------------------------------------
@@ -974,6 +993,50 @@ fn a_time_outside_four_digit_years_is_clamped_and_still_24_characters() {
         assert_eq!(line, format!("{stamp} INFO  app \"m\"\n"));
         let read = parse_text_line(&line, true).unwrap();
         assert_eq!(read.time.unwrap().len(), 24);
+    }
+}
+
+#[test]
+fn the_clock_values_at_the_borders() {
+    // G81 (a new item; see docs/plan/catalogue-additions.md)
+    // One nanosecond before 1970; the second after a leap second (Unix
+    // time has no leap seconds: 2016-12-31T23:59:60 is not a time a
+    // clock can give, and second 1 483 228 800 is the next midnight);
+    // the first instant of the year 10000; the year before the year 0.
+    let clocks: [(Clock, &str); 6] = [
+        (
+            || UNIX_EPOCH - Duration::from_nanos(1),
+            "1969-12-31T23:59:59.999Z",
+        ),
+        (
+            || UNIX_EPOCH + Duration::from_secs(1_483_228_800),
+            "2017-01-01T00:00:00.000Z",
+        ),
+        (
+            || UNIX_EPOCH + Duration::from_secs(1_483_228_799),
+            "2016-12-31T23:59:59.000Z",
+        ),
+        (
+            || UNIX_EPOCH + Duration::from_secs(253_402_300_800),
+            "9999-12-31T23:59:59.999Z",
+        ),
+        (
+            // The middle of the year before the year 0.
+            || UNIX_EPOCH - Duration::from_secs(62_167_219_200 + 180 * 86_400),
+            "0000-01-01T00:00:00.000Z",
+        ),
+        (|| UNIX_EPOCH, "1970-01-01T00:00:00.000Z"),
+    ];
+    for (clock, stamp) in clocks {
+        let line = text_with(|s| s.clock(clock), Level::Info, "app", &"m", &[]);
+        assert_eq!(line, format!("{stamp} INFO  app \"m\"\n"));
+        let out = Shared::default();
+        let logger = Logger::new(xbase::log::JsonSink::new(out.clone()).clock(clock));
+        logger.log(Level::Info, "app", &"m", &[]);
+        assert_eq!(
+            out.text(),
+            format!("{{\"ts\":\"{stamp}\",\"level\":\"info\",\"target\":\"app\",\"msg\":\"m\"}}\n")
+        );
     }
 }
 

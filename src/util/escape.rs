@@ -16,23 +16,43 @@
 //!
 //! Proposal 5.7 lists: the C0 controls, DEL, the C1 controls, U+2028,
 //! U+2029, the direction controls, U+200B to U+200D, U+2060, U+FEFF,
-//! U+FFF9 to U+FFFB and the tag block. The orchestrator widened the set
-//! on purpose by characters that print as nothing or as a blank and
-//! could hide text from a reader: U+00AD, U+034F, U+115F, U+1160,
-//! U+17B4, U+17B5, U+180B to U+180F, U+2061 to U+2064, U+206A to U+206F,
-//! U+3164 and U+FFA0.
+//! U+FFF9 to U+FFFB and the tag block. The set was widened twice, on
+//! purpose, and is now: **every character that prints as nothing, or as
+//! a blank that is not the plain space, or that changes the layout of
+//! the text around it.** The edge-case audit (defect D4) showed that
+//! two different values could otherwise look the same on a screen. In a
+//! log line and in an error text an escaped character harms nothing.
 //!
-//! Deliberately **not** in the set, and so written as they are:
+//! Rust's standard library has no tables of character categories, so
+//! the set is written out as ranges. They were taken from **Unicode
+//! 16.0**:
 //!
-//! - the variation selectors, U+FE00 to U+FE0F and U+E0100 to U+E01EF:
-//!   emoji and CJK text need them;
-//! - spaces of every kind (U+00A0, U+2000 to U+200A, U+202F, U+205F,
-//!   U+3000); in a text log line they are inside quotes;
-//! - the other format characters (U+0600 to U+0605, U+06DD, U+070F,
-//!   U+110BD, U+1D173 to U+1D17A), U+2800, U+FFFC, non-characters and
-//!   private-use characters.
+//! - the controls (category Cc);
+//! - the format characters (category Cf), all of them;
+//! - the line and paragraph separators (Zl, Zp);
+//! - every space separator (Zs) except the plain space U+0020: U+00A0,
+//!   U+1680, U+2000 to U+200A, U+202F, U+205F, U+3000;
+//! - every character with the property `Default_Ignorable_Code_Point`,
+//!   which holds the variation selectors (U+FE00 to U+FE0F, U+E0100 to
+//!   U+E01EF), the fillers U+115F, U+1160, U+3164 and U+FFA0, U+034F,
+//!   U+17B4, U+17B5, and the reserved ranges U+2065, U+FFF0 to U+FFF8
+//!   and U+E0000 to U+E0FFF;
+//! - the non-characters: U+FDD0 to U+FDEF and the last two code points
+//!   of every plane (U+FFFE, U+FFFF, U+1FFFE, ... U+10FFFF);
+//! - the blank Braille pattern U+2800.
 //!
-//! None of these can break a line or change the direction of text.
+//! An emoji that is written with a variation selector or a joiner
+//! therefore shows the escape in a log line. The reader of a JSON line
+//! gets the character back when the string is decoded.
+//!
+//! **A limit.** The list is fixed in the code. A format or invisible
+//! character that a later version of Unicode adds is not escaped until
+//! the list is brought up to date. Still **not** in the set, and so
+//! written as they are: private-use characters (U+E000 to U+F8FF and
+//! planes 15 and 16, apart from their last two code points), code
+//! points that are not assigned and not named above, U+FFFC, combining
+//! marks, and letters that look like other letters. None of these can
+//! break a line or change the direction of text.
 //!
 //! `tests/common` holds its own copy of the set (`first_unsafe_char`),
 //! so that a test does not check the escaper against itself. The two
@@ -54,42 +74,71 @@
 use std::fmt;
 
 /// True for a character that must never reach a terminal or a log file
-/// as it is:
+/// as it is (ranges of Unicode 16.0; see the top of this file):
 ///
 /// - C0 controls, U+0000 to U+001F (CR, LF, ESC, ...);
 /// - DEL, U+007F, and the C1 controls, U+0080 to U+009F;
 /// - the line and paragraph separators, U+2028 and U+2029;
 /// - the direction controls: U+061C, U+200E, U+200F, U+202A to U+202E,
 ///   U+2066 to U+2069;
-/// - invisible characters: U+200B to U+200D, U+2060, U+FEFF, U+FFF9 to
-///   U+FFFB;
-/// - more characters that print as nothing or as a blank: the soft hyphen
-///   U+00AD, U+034F, U+115F, U+1160, U+17B4, U+17B5, U+180B to U+180F,
-///   U+2061 to U+2064, U+206A to U+206F, U+3164, U+FFA0;
-/// - the tag block, U+E0000 to U+E007F.
+/// - the other format characters: U+00AD, U+0600 to U+0605, U+06DD,
+///   U+070F, U+0890, U+0891, U+08E2, U+180E, U+200B to U+200D, U+2060 to
+///   U+2064, U+206A to U+206F, U+FEFF, U+FFF9 to U+FFFB, U+110BD,
+///   U+110CD, U+13430 to U+1343F, U+1BCA0 to U+1BCA3, U+1D173 to
+///   U+1D17A;
+/// - the spaces that are not U+0020: U+00A0, U+1680, U+2000 to U+200A,
+///   U+202F, U+205F, U+3000;
+/// - the variation selectors: U+180B to U+180D, U+180F, U+FE00 to
+///   U+FE0F, U+E0100 to U+E01EF;
+/// - more characters that print as nothing or as a blank: U+034F,
+///   U+115F, U+1160, U+17B4, U+17B5, U+2065, U+2800, U+3164, U+FFA0,
+///   U+FFF0 to U+FFF8;
+/// - the tag block and the reserved code points after it, U+E0000 to
+///   U+E0FFF;
+/// - the non-characters: U+FDD0 to U+FDEF, and U+FFFE and U+FFFF of
+///   every plane.
 ///
 /// The backslash and the double quote are not in this set. The writers
 /// below escape them as their form needs.
 pub(crate) fn is_unsafe_char(c: char) -> bool {
+    let code = u32::from(c);
+    // The last two code points of each of the 17 planes.
+    if code & 0xFFFE == 0xFFFE {
+        return true;
+    }
     matches!(
-        u32::from(c),
+        code,
         0x0000..=0x001F
-            | 0x007F..=0x009F
+            | 0x007F..=0x00A0
             | 0x00AD
             | 0x034F
+            | 0x0600..=0x0605
             | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
             | 0x115F..=0x1160
+            | 0x1680
             | 0x17B4..=0x17B5
             | 0x180B..=0x180F
-            | 0x200B..=0x200F
-            | 0x2028..=0x202E
-            | 0x2060..=0x2064
-            | 0x2066..=0x206F
+            | 0x2000..=0x200F
+            | 0x2028..=0x202F
+            | 0x205F..=0x206F
+            | 0x2800
+            | 0x3000
             | 0x3164
-            | 0xFFA0
+            | 0xFDD0..=0xFDEF
+            | 0xFE00..=0xFE0F
             | 0xFEFF
-            | 0xFFF9..=0xFFFB
-            | 0xE0000..=0xE007F
+            | 0xFFA0
+            | 0xFFF0..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0000..=0xE0FFF
     )
 }
 
@@ -199,34 +248,80 @@ mod tests {
         out
     }
 
-    /// The escape set of proposal 5.7 and the characters the orchestrator
-    /// added to it, written out range by range.
+    /// The escape set, written out a second time, group by group, as
+    /// the top of this file describes it (Unicode 16.0).
     fn in_escape_set(cp: u32) -> bool {
         const RANGES: &[(u32, u32)] = &[
+            // Cc: controls.
             (0x0000, 0x001F),
-            (0x007F, 0x007F),
-            (0x0080, 0x009F),
+            (0x007F, 0x009F),
+            // Zl, Zp.
             (0x2028, 0x2028),
             (0x2029, 0x2029),
-            (0x061C, 0x061C),
-            (0x200E, 0x200E),
-            (0x200F, 0x200F),
-            (0x202A, 0x202E),
-            (0x2066, 0x2069),
-            (0x200B, 0x200D),
-            (0x2060, 0x2060),
+            // Zs without U+0020.
+            (0x00A0, 0x00A0),
+            (0x1680, 0x1680),
+            (0x2000, 0x200A),
+            (0x202F, 0x202F),
+            (0x205F, 0x205F),
+            (0x3000, 0x3000),
+            // Cf: format characters.
             (0x00AD, 0x00AD),
+            (0x0600, 0x0605),
+            (0x061C, 0x061C),
+            (0x06DD, 0x06DD),
+            (0x070F, 0x070F),
+            (0x0890, 0x0891),
+            (0x08E2, 0x08E2),
+            (0x180E, 0x180E),
+            (0x200B, 0x200F),
+            (0x202A, 0x202E),
+            (0x2060, 0x2064),
+            (0x2066, 0x206F),
+            (0xFEFF, 0xFEFF),
+            (0xFFF9, 0xFFFB),
+            (0x110BD, 0x110BD),
+            (0x110CD, 0x110CD),
+            (0x13430, 0x1343F),
+            (0x1BCA0, 0x1BCA3),
+            (0x1D173, 0x1D17A),
+            (0xE0001, 0xE0001),
+            (0xE0020, 0xE007F),
+            // Default_Ignorable_Code_Point that is not Cf.
             (0x034F, 0x034F),
             (0x115F, 0x1160),
             (0x17B4, 0x17B5),
-            (0x180B, 0x180F),
-            (0x2061, 0x2064),
-            (0x206A, 0x206F),
+            (0x180B, 0x180D),
+            (0x180F, 0x180F),
+            (0x2065, 0x2065),
             (0x3164, 0x3164),
+            (0xFE00, 0xFE0F),
             (0xFFA0, 0xFFA0),
-            (0xFEFF, 0xFEFF),
-            (0xFFF9, 0xFFFB),
-            (0xE0000, 0xE007F),
+            (0xFFF0, 0xFFF8),
+            (0xE0000, 0xE0000),
+            (0xE0002, 0xE001F),
+            (0xE0080, 0xE0FFF),
+            // Non-characters.
+            (0xFDD0, 0xFDEF),
+            (0xFFFE, 0xFFFF),
+            (0x1FFFE, 0x1FFFF),
+            (0x2FFFE, 0x2FFFF),
+            (0x3FFFE, 0x3FFFF),
+            (0x4FFFE, 0x4FFFF),
+            (0x5FFFE, 0x5FFFF),
+            (0x6FFFE, 0x6FFFF),
+            (0x7FFFE, 0x7FFFF),
+            (0x8FFFE, 0x8FFFF),
+            (0x9FFFE, 0x9FFFF),
+            (0xAFFFE, 0xAFFFF),
+            (0xBFFFE, 0xBFFFF),
+            (0xCFFFE, 0xCFFFF),
+            (0xDFFFE, 0xDFFFF),
+            (0xEFFFE, 0xEFFFF),
+            (0xFFFFE, 0xFFFFF),
+            (0x10FFFE, 0x10FFFF),
+            // Blank Braille.
+            (0x2800, 0x2800),
         ];
         RANGES.iter().any(|&(low, high)| (low..=high).contains(&cp))
     }
@@ -369,19 +464,48 @@ mod tests {
             '~',
             '\\',
             '"',
-            '\u{a0}',
             'é',
             '\u{2027}',
-            '\u{202f}',
-            '\u{2065}',
+            '\u{2801}',
+            '\u{e000}',
             '\u{fffc}',
             '\u{fffd}',
             '\u{1f600}',
-            '\u{dffff}',
-            '\u{e0080}',
-            '\u{10ffff}',
+            '\u{dfffd}',
+            '\u{e1000}',
+            '\u{10fffd}',
         ] {
             assert!(!is_unsafe_char(c), "{c:?}");
+        }
+        // Defect D4 of the edge-case audit: each of these was written
+        // raw before the set was widened.
+        for c in [
+            '\u{a0}',
+            '\u{600}',
+            '\u{6dd}',
+            '\u{70f}',
+            '\u{8e2}',
+            '\u{1680}',
+            '\u{2000}',
+            '\u{202f}',
+            '\u{205f}',
+            '\u{2065}',
+            '\u{2800}',
+            '\u{3000}',
+            '\u{fdd0}',
+            '\u{fe0f}',
+            '\u{fff0}',
+            '\u{ffff}',
+            '\u{110bd}',
+            '\u{13430}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{dffff}',
+            '\u{e0080}',
+            '\u{e0100}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_unsafe_char(c), "{c:?}");
         }
     }
 

@@ -98,7 +98,7 @@
 //! # if cfg!(unix) {
 //! let a = Uuid::v7()?;
 //! let b = Uuid::v7()?;
-//! assert!(b > a); // in order inside one running program
+//! assert!(b > a); // in order inside one running program (see the limits)
 //! let ulid = Ulid::new()?;
 //! assert_eq!(ulid.to_string().len(), 26);
 //! # }
@@ -141,7 +141,9 @@
 //! - No public function panics, for any input.
 //! - No hidden inputs: no environment variable is read, no file is
 //!   opened except the two random devices of the kernel, no network, no
-//!   child program.
+//!   child program. (One number is asked of the operating system: the
+//!   ID of the running program, so that a generator can tell that it
+//!   was copied by a `fork`.)
 //! - xbase itself never logs.
 //!
 //! # What xbase promises
@@ -157,46 +159,126 @@
 //! 5. No error made by xbase contains input bytes.
 //! 6. A [`Secret`] never appears in `Debug` output, in an error, or in a
 //!    log line.
-//! 7. One log record is exactly one line. No control code, terminal
-//!    escape or direction override passes from data into a log line or an
-//!    error text.
+//! 7. One log record is one line, and no record shares a line with
+//!    another, also when a writer fails part of the way through a line.
+//!    No control code, terminal escape or direction override passes from
+//!    data into a log line or an error text.
 //! 8. A logging call never panics, never deadlocks and never returns an
 //!    error to the caller.
 //! 9. xbase has no dependencies, no build script and no `unsafe`.
 //!
 //! # Limits, said plainly
 //!
+//! **Constant time and secrets**
+//!
 //! - Constant time ([`ct::eq`] and the codecs) is written into the
 //!   code, not proven on machine code. Safe Rust has no way to forbid
-//!   the compiler from adding a branch. The machine code was read once,
-//!   for rustc 1.97 on x86-64, and had no branch on a data byte; that is
-//!   a look at one compiler, not a proof.
+//!   the compiler from adding a branch. The machine code of `ct::eq` and
+//!   of the three decoders was read once, for rustc 1.97.0 on x86-64, at
+//!   optimisation levels 0 to 3, `s` and `z`: no branch on a data byte
+//!   and no table indexed by data on the success path. On the failure
+//!   path the time tells where the first bad character is. That is a
+//!   look at one compiler, not a proof.
 //! - Wiping a [`Secret`] is best effort. Copies made before the wipe, by
 //!   moves or by the allocator, are not reached.
+//! - A `Secret` is wiped when it is dropped. It is not wiped when it is
+//!   never dropped: `mem::forget`, a leaked `Box` or `Arc`, a `static`,
+//!   `process::exit`, a panic with `panic = "abort"`, a signal that ends
+//!   the program.
+//!
+//! **Panics and code of the caller**
+//!
 //! - With `panic = "abort"`, a panic inside a log sink cannot be caught.
-//!   Without it, a caught panic still prints through the default panic
-//!   hook of Rust.
+//!   Without it, a caught panic still runs the panic hook of the
+//!   program, and the default hook prints. A hook that itself panics
+//!   ends the program; xbase cannot catch that.
 //! - "No public function panics" is a promise about the code of xbase.
 //!   Where xbase runs code of the caller (the `Display` or `Drop` of a
 //!   cause held by an [`Error`], a writer, a sink), a panic raised
-//!   *there* is caught inside a log call and nowhere else. An `Err`
-//!   returned by such a `Display` is never turned into a panic.
-//! - IDs are in order inside one running program only. After a `fork`
-//!   the generators do not continue the copied state; see [`mod@uuid`]
-//!   and [`mod@ulid`]. Do not `fork` a program with several threads
-//!   while another thread makes an ID or reads random numbers: a lock
-//!   held at that instant stays held in the child.
+//!   *there* is caught inside a log call and nowhere else: it passes
+//!   through `{:?}`, [`Error::report`], a conversion with `?` and the
+//!   drop of the error. An `Err` returned by such a `Display` is never
+//!   turned into a panic.
+//! - An [`Error`] that becomes a cause inside a `Box`, an `Arc` or a
+//!   `std::io::Error` is taken out of the wrapper, so that the cap of
+//!   1 024 causes and the drop without recursion hold. An error wrapped
+//!   in any other type (a wrapper of your own, a wrapper around a
+//!   wrapper) is outside that cap and is dropped by recursion; some
+//!   thousands of levels of such wrapping overflow a small stack.
+//!
+//! **IDs**
+//!
+//! - The order of generated IDs holds inside one running program, and
+//!   there **except across a correction of the clock by more than 10
+//!   seconds backwards**. A clock that reads up to 10 seconds behind
+//!   the largest reading a generator has seen is a clock that stepped
+//!   back: the generator keeps its time and counts up (every monotonic
+//!   ULID in that span is the one before plus 1, with no new random
+//!   bits). A clock that reads further behind is taken as a clock that
+//!   was wrong and has been set right: the generator starts again from
+//!   that reading with fresh random bits, and the IDs made from then on
+//!   are below the ones made while the clock was ahead. So one wrong
+//!   reading of the clock does not decide every later ID of the program.
+//! - After a `fork`, the child has a copy of the generator's state. The
+//!   first call in the child does not count on from it: it moves the
+//!   time 1 millisecond past the copied time (or to the clock, when
+//!   that is later) and takes fresh random bits. So the first ID of a
+//!   child is above every ID made before the `fork`. The check goes by
+//!   the process ID and cannot see a child that was given the very ID
+//!   its parent had. `next_from_parts` makes no check. See [`mod@uuid`]
+//!   and [`mod@ulid`].
+//! - Do not `fork` a program with several threads while another thread
+//!   makes an ID or reads random numbers: a lock held at that instant
+//!   stays held in the child, and the child's next call waits for ever.
+//!
+//! **Memory**
+//!
+//! - A buffer whose size comes from the input is asked for in a way
+//!   that can fail, and a refusal is the error `xbase.alloc.failed`; a
+//!   size that overflows is an error too. The error value itself and a
+//!   few other small pieces of fixed size are allocated in the normal
+//!   way; a program that cannot get even those is ended by the
+//!   allocator, as any Rust program is.
 //! - On Linux with memory overcommit, an allocation can succeed and the
 //!   program be killed later. Put a limit of your own on lengths that
 //!   come from outside.
+//!
+//! **The random source**
+//!
 //! - Other code in the same program that closes the descriptor of the
 //!   random device and lets another file take its number during a read,
 //!   between the two checks, is not caught. See [`mod@random`].
+//! - In a program that is not started by the Rust runtime (a library
+//!   loaded by a C program) and whose standard descriptors are closed,
+//!   the kept handle of the random source can get the number 0, 1 or 2.
+//!
+//! **Logging**
+//!
+//! - When a writer takes a part of a line and then fails, the half line
+//!   stays in the output, as a broken line by itself; the next record
+//!   begins with a line break. After a writer that panicked the next
+//!   record begins with a line break too, which gives one empty line
+//!   when the writer had written nothing.
+//! - A log call waits for as long as its writer waits. A pipe that
+//!   nobody reads stops every thread that logs to it.
+//! - Any code in the program can replace or remove the logger of the
+//!   program or change its level ([`log::set_logger`],
+//!   [`log::clear_logger`], [`log::set_level`]).
+//! - A sink that is not one of the built-in ones gets every field as it
+//!   was given: only a [`Secret`] is hidden from it, a value under a key
+//!   such as `password` is not, and nothing is escaped or cut.
 //! - A log line longer than `PIPE_BUF` can interleave with the output of
 //!   another program that writes to the same pipe or file.
 //! - The message of a log record is not searched for secrets, and
 //!   neither is the text of a [`log::display`] or [`log::debug`] value.
-//!   A field is hidden by its key or by its type.
+//!   A field is hidden by its key or by its type. At most 1 024 bytes
+//!   of a key are read; a longer key is hidden without being read.
+//! - A line has a fixed size. With the default caps the first 20 fields
+//!   of a record always fit whole; past that, a field that is too long
+//!   is cut and fields that find no room are lost and counted.
+//! - The escape set is a fixed list, taken from Unicode 16.0 (see
+//!   [`mod@error`]). An invisible character that a later version of
+//!   Unicode adds is not escaped until the list is brought up to date.
 //!
 //! The full list, with the threats and the tests behind them, is in
 //! `docs/security.md` of the repository.
@@ -208,12 +290,15 @@
 //! | Platform | Pure code (errors, encodings, parsing, secrets) | Logging | OS random and ID generation | Status |
 //! |---|---|---|---|---|
 //! | Linux, Android | works | works | works: `/dev/urandom`, checked on every call; `/dev/random` read once for seeding | Linux x86-64: **tested**. Android, other architectures, kernels before 5.6: not tested |
-//! | macOS, the BSDs, other Unix | by design | by design | by design: `/dev/urandom`, checked as a character device | type-checked for one macOS target, **not tested** |
+//! | macOS, the BSDs, other Unix | by design | by design | by design: `/dev/urandom`, checked as a character device and as the same device as the first time | type-checked for one macOS target, **not tested** |
 //! | Windows | by design | by design | **returns an error** (`xbase.random.unsupported`); IDs from caller bytes work | type-checked, **not tested** |
 //! | wasm | by design | without the clock on `wasm32-unknown-unknown` | returns an error | type-checked, not a target |
 //!
 //! "By design" means the code has no platform-specific part there and
-//! compiles for the target. No test run stands behind it.
+//! compiles for the target. No test run stands behind it. Not verified
+//! either: Linux kernels before 5.6, early boot, 32-bit targets, and
+//! the value of the no-wait flag for MIPS and SPARC (written from
+//! memory of the kernel headers).
 //!
 //! # Layer
 //!

@@ -323,25 +323,35 @@ fn numbers_never_panic() {
 }
 
 /// The rule of the spec, written a second time as plainly as possible:
-/// the state is one optional number, the last ULID.
-fn model(last: &mut Option<u128>, millis: u64, random: u128) -> Result<u128, &'static str> {
+/// the state is the last ULID and the largest time given so far.
+fn model(last: &mut Option<(u128, u64)>, millis: u64, random: u128) -> Result<u128, &'static str> {
     if millis > MAX_MILLIS {
         return Err("xbase.clock.too_far");
     }
     if random > MAX_RANDOM {
         return Err("xbase.ulid.invalid_parts");
     }
+    let fresh = (u128::from(millis) << 80) | random;
     let next = match *last {
-        Some(value) if u128::from(millis) <= value >> 80 => {
+        // More than 10 seconds below the largest time given: a clock
+        // that was wrong and has been set right. The generator starts
+        // again (finding S4 of the security review).
+        Some((_, high)) if high - millis.min(high) > 10_000 => {
+            *last = Some((fresh, millis));
+            return Ok(fresh);
+        }
+        Some((value, high)) if u128::from(millis) <= value >> 80 => {
             if value & MAX_RANDOM == MAX_RANDOM {
                 return Err("xbase.ulid.exhausted");
             }
-            value + 1
+            *last = Some((value + 1, high.max(millis)));
+            return Ok(value + 1);
         }
-        _ => (u128::from(millis) << 80) | random,
+        Some((_, high)) => (fresh, high.max(millis)),
+        None => (fresh, millis),
     };
     *last = Some(next);
-    Ok(next)
+    Ok(next.0)
 }
 
 #[test]
@@ -352,10 +362,12 @@ fn generator_with_random_clocks_only_goes_up() {
     // a documented one, and both agree with the model above.
     let mut rng = Rng::new(DEFAULT_SEED ^ 6);
     let mut errors = [0usize; 3];
+    let mut corrections = 0usize;
     for run in 0..200 {
         let mut ids = UlidGenerator::new();
         let mut last_model = None;
         let mut last: Option<Ulid> = None;
+        let mut high = 0u64;
         let mut clock: u64 = match rng.below(4) {
             0 => 0,
             1 => MAX_MILLIS - rng.below(3),
@@ -382,7 +394,16 @@ fn generator_with_random_clocks_only_goes_up() {
             match (got, want) {
                 (Ok(id), Ok(value)) => {
                     assert_eq!(id.to_u128(), value, "run {run} step {step}");
-                    if let Some(last) = last {
+                    // The order holds except across a corrected clock.
+                    let corrected = high.saturating_sub(clock) > 10_000;
+                    if corrected {
+                        corrections += 1;
+                        assert_eq!(id.unix_millis(), clock);
+                        high = clock;
+                    } else {
+                        high = high.max(clock);
+                    }
+                    if let Some(last) = last.filter(|_| !corrected) {
                         assert!(id > last, "run {run} step {step}");
                         assert!(id.to_string() > last.to_string());
                         assert!(id.unix_millis() >= last.unix_millis());
@@ -402,8 +423,10 @@ fn generator_with_random_clocks_only_goes_up() {
             }
         }
     }
-    // Each documented error was met.
+    // Each documented error was met, and so were corrected clocks and
+    // steps back that are not corrections.
     assert!(errors.iter().all(|&n| n > 0), "{errors:?}");
+    assert!(corrections > 1_000, "{corrections}");
 }
 
 #[cfg(unix)]

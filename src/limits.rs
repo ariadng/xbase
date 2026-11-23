@@ -54,15 +54,31 @@ pub(crate) const LOG_MAX_LINE_BYTES: usize = 65_536;
 /// Longest log key, in bytes, before it is cut.
 pub(crate) const LOG_MAX_KEY_BYTES: usize = 64;
 
+/// Bytes of a log key that the redaction check reads. A longer key is
+/// hidden without being read.
+pub(crate) const LOG_REDACT_KEY_BYTES: usize = 1_024;
+
 /// Lines a `MemorySink` keeps. The oldest are dropped first.
 pub(crate) const MEMORY_SINK_MAX_LINES: usize = 10_000;
 
-/// Interrupted writes of one log line retried in a row. The same number
-/// as for the random device.
+/// Interrupted writes of one log line that are tried again, in a row.
+/// The same number as for the random device, with the same meaning.
 pub(crate) const LOG_MAX_WRITE_INTERRUPTS: usize = RANDOM_MAX_INTERRUPTS;
 
-/// Interrupted reads of the random device retried in a row.
+/// Interrupted reads of the random device that are tried again, in a
+/// row: 1 024 retries. The 1 025th interrupted call in a row is the
+/// error. A call that makes progress starts the count again.
 pub(crate) const RANDOM_MAX_INTERRUPTS: usize = 1_024;
+
+/// How far behind the largest reading an ID generator has seen the
+/// clock may read, in milliseconds, and still be taken as "the clock
+/// went back a little": the generator keeps its time and counts up. A
+/// reading that is further behind than this is taken as a correction of
+/// a clock that was wrong: the generator starts again from that reading,
+/// with fresh random bits. Ten seconds is far above any step a running
+/// clock makes by itself (leap-second smearing, NTP slewing) and far
+/// below any wrong setting worth the name.
+pub(crate) const ID_CLOCK_BACK_MILLIS: u64 = 10_000;
 
 /// Refills of the draw buffer in one rejection-sampling call.
 pub(crate) const RANDOM_MAX_REFILLS: usize = 64;
@@ -92,9 +108,11 @@ mod tests {
         assert_eq!(LOG_MAX_FIELDS, 64);
         assert_eq!(LOG_MAX_LINE_BYTES, 65_536);
         assert_eq!(LOG_MAX_KEY_BYTES, 64);
+        assert_eq!(LOG_REDACT_KEY_BYTES, 1_024);
         assert_eq!(MEMORY_SINK_MAX_LINES, 10_000);
         assert_eq!(RANDOM_MAX_INTERRUPTS, 1_024);
         assert_eq!(LOG_MAX_WRITE_INTERRUPTS, 1_024);
+        assert_eq!(ID_CLOCK_BACK_MILLIS, 10_000);
         assert_eq!(RANDOM_MAX_REFILLS, 64);
         assert_eq!(RANDOM_DRAW_BUFFER_BYTES, 256);
     }

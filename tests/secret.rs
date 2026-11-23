@@ -162,8 +162,10 @@ fn wiping_a_vector_zeroes_its_whole_buffer() {
     assert_eq!(bytes.as_ptr(), pointer);
     assert_eq!(bytes.capacity(), capacity);
     // Read the whole buffer back. (`resize` writes zeros itself, so this
-    // step alone proves little; the unit test of `zero_whole_buffer` in
-    // src/secret.rs reads the buffer before anything is written again.)
+    // step alone proves little. The unit test of `zero_whole_buffer` in
+    // src/secret.rs reads the buffer before anything is written again,
+    // and `a_wiped_buffer_holds_zeros_as_the_operating_system_sees_it`
+    // below reads it from outside.)
     bytes.resize(capacity, 0);
     assert_eq!(bytes.as_ptr(), pointer);
     assert!(bytes.iter().all(|&byte| byte == 0));
@@ -284,6 +286,146 @@ fn a_clone_is_an_independent_secret() {
     let copy = text.clone();
     drop(text);
     assert_eq!(copy.expose(), "pass");
+
+    // Each clone is wiped when it is dropped, each exactly once, and a
+    // clone that still lives was not. (The edge-case audit found that
+    // this test passed when `Drop` did not wipe at all.)
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Clone)]
+    struct Counted {
+        wipes: Arc<AtomicUsize>,
+        value: u32,
+    }
+    impl Wipe for Counted {
+        fn wipe(&mut self) {
+            self.wipes.fetch_add(1, Ordering::SeqCst);
+            self.value = 0;
+        }
+    }
+    let wipes = Arc::new(AtomicUsize::new(0));
+    let first = Secret::new(Counted {
+        wipes: Arc::clone(&wipes),
+        value: 7,
+    });
+    let second = first.clone();
+    let third = second.clone();
+    assert_eq!(wipes.load(Ordering::SeqCst), 0);
+    drop(first);
+    assert_eq!(wipes.load(Ordering::SeqCst), 1);
+    assert_eq!(second.expose().value, 7);
+    assert_eq!(third.expose().value, 7);
+    drop(third);
+    assert_eq!(wipes.load(Ordering::SeqCst), 2);
+    assert_eq!(second.expose().value, 7);
+    drop(second);
+    assert_eq!(wipes.load(Ordering::SeqCst), 3);
+}
+
+/// The bytes of this program's own memory from `pointer` on, read
+/// through the operating system, or `None` where that cannot be done.
+///
+/// This is how a test in safe Rust can look at a buffer past its
+/// length: a vector that was wiped has the length 0, and safe Rust
+/// gives no way to read the room behind the length. Linux shows the
+/// memory of a program as the file `/proc/self/mem`; reading a part of
+/// that file that the program owns is an ordinary, safe file read.
+#[cfg(target_os = "linux")]
+fn memory_at(pointer: *const u8, len: usize) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut memory = std::fs::File::open("/proc/self/mem").ok()?;
+    memory.seek(SeekFrom::Start(pointer as usize as u64)).ok()?;
+    let mut bytes = vec![0u8; len];
+    memory.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wiped_buffer_holds_zeros_as_the_operating_system_sees_it() {
+    // S15 (a new item; see docs/plan/catalogue-additions.md), S7, S8.
+    // The edge-case audit found that S8 passed, and the whole suite
+    // with it, when `String::wipe` only cleared the string: the old
+    // test read the buffer back through `resize`, which writes the
+    // zeros itself. Here the buffer is read while the test still owns
+    // it and before anything is written to it again.
+    //
+    // What this can show: after `wipe` returned, every byte of the
+    // buffer the value owns, the full capacity, is zero in memory.
+    // What it cannot show: that no copy was made before (a move, a
+    // vector that grew), and that the same holds for a buffer that is
+    // freed right after the wipe, where the compiler could in theory
+    // drop the stores.
+
+    // First: the way of reading sees what it should. A vector that is
+    // only cleared still holds its bytes behind its length.
+    let mut control = vec![0xC7u8; 64];
+    control.clear();
+    let Some(seen) = memory_at(control.as_ptr(), control.capacity()) else {
+        eprintln!("cannot read /proc/self/mem here: the wipe was not looked at from outside");
+        return;
+    };
+    assert!(
+        seen.iter().take(64).all(|&byte| byte == 0xC7),
+        "reading the memory of this program does not show what is in it"
+    );
+    drop(control);
+
+    // A string with room to spare: the text, and old text in the room
+    // behind it.
+    let mut text = String::with_capacity(96);
+    text.push_str("hunter2 hunter2 hunter2 hunter2 hunter2 hunter2");
+    text.truncate(7);
+    let pointer = text.as_ptr();
+    let capacity = text.capacity();
+    let before = memory_at(pointer, capacity).unwrap();
+    assert_eq!(&before[..15], b"hunter2 hunter2");
+    text.wipe();
+    assert_eq!(text, "");
+    assert_eq!(text.as_ptr(), pointer);
+    assert_eq!(text.capacity(), capacity);
+    let after = memory_at(pointer, capacity).unwrap();
+    assert!(after.iter().all(|&byte| byte == 0), "{after:?}");
+    drop(text);
+
+    // The same for a vector: three bytes in use, sixty-one old ones in
+    // the room behind them.
+    let mut bytes = vec![0xAAu8; 64];
+    bytes.truncate(3);
+    let pointer = bytes.as_ptr();
+    let capacity = bytes.capacity();
+    let before = memory_at(pointer, capacity).unwrap();
+    assert!(before.iter().take(64).all(|&byte| byte == 0xAA));
+    bytes.wipe();
+    assert!(bytes.is_empty());
+    assert_eq!(bytes.as_ptr(), pointer);
+    let after = memory_at(pointer, capacity).unwrap();
+    assert!(after.iter().all(|&byte| byte == 0), "{after:?}");
+    drop(bytes);
+
+    // A boxed slice and an array, which can also be read directly.
+    let mut boxed: Box<[u8]> = vec![0x5Au8; 48].into_boxed_slice();
+    boxed.wipe();
+    assert!(
+        memory_at(boxed.as_ptr(), 48)
+            .unwrap()
+            .iter()
+            .all(|&b| b == 0)
+    );
+    assert!(boxed.iter().all(|&byte| byte == 0));
+    let mut array = [0x5Au8; 48];
+    array.wipe();
+    assert!(
+        memory_at(array.as_ptr(), 48)
+            .unwrap()
+            .iter()
+            .all(|&b| b == 0)
+    );
+
+    // A secret that is still alive was not wiped by a look at it.
+    let secret = Secret::new(String::from("still here"));
+    let seen = memory_at(secret.expose().as_ptr(), 10).unwrap();
+    assert_eq!(seen, b"still here");
 }
 
 #[test]

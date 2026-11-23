@@ -273,15 +273,18 @@ fn the_clock_steps_back() {
     let mut generator = UuidV7Generator::new();
     let mut last = generator.next_from_parts(start, random(0x10, 7)).unwrap();
     let mut expected_counter = 0x10;
+    // "Back" has a bound of 10 seconds (finding S4 of the security
+    // review); `a_clock_that_was_wrong_and_is_set_right` is about a
+    // clock that is further behind.
     for clock in [
         start - 1,
-        start - 3_600_000,
-        0,
+        start - 3_600,
+        start - 10_000,
         start - 1,
         start,
-        1,
+        start - 9_999,
         start,
-        0,
+        start - 10_000,
     ] {
         // The seed is the largest, the random part the smallest: neither
         // may decide.
@@ -350,6 +353,117 @@ fn more_calls_than_the_counter_has_room_for() {
 }
 
 #[test]
+fn a_clock_that_was_wrong_and_is_set_right_starts_the_generator_again() {
+    // U53 (a new item; see docs/plan/catalogue-additions.md)
+    // Finding S4 of the security review: one reading of the clock far
+    // ahead set the time of every later UUID of the program, and one
+    // reading at the last millisecond left the generator returning
+    // `exhausted` for ever after 2 049 more UUIDs. A time more than 10
+    // seconds below the largest time given is now taken as a corrected
+    // clock.
+    let year = 31_536_000_000u64;
+    let now = 1_800_000_000_000u64;
+    let mut generator = UuidV7Generator::new();
+    let a = generator.next_from_parts(now, random(0x10, 1)).unwrap();
+    // One wrong reading, a year ahead.
+    let wrong = generator
+        .next_from_parts(now + year, random(0x20, 2))
+        .unwrap();
+    assert_eq!((time_of(wrong), counter_of(wrong)), (now + year, 0x20));
+    assert!(wrong > a);
+    // The clock is right again: the time of the clock and a fresh
+    // counter, not the wrong time with the counter plus 1.
+    let b = generator.next_from_parts(now + 1, random(0x30, 3)).unwrap();
+    assert_eq!((time_of(b), counter_of(b)), (now + 1, 0x30));
+    // This is the one place where the order does not hold.
+    assert!(b < wrong);
+    // From there everything is as before.
+    let c = generator.next_from_parts(now + 1, random(0, 0)).unwrap();
+    assert_eq!((time_of(c), counter_of(c)), (now + 1, 0x31));
+    let d = generator
+        .next_from_parts(now - 9_999, random(0, 0))
+        .unwrap();
+    assert_eq!((time_of(d), counter_of(d)), (now + 1, 0x32));
+    let e = generator.next_from_parts(now + 2, random(5, 0)).unwrap();
+    assert_eq!((time_of(e), counter_of(e)), (now + 2, 5));
+    assert!(a < b && b < c && c < d && d < e);
+
+    // The border, to the millisecond: 10 000 behind keeps the time,
+    // 10 001 behind starts again.
+    for (behind, again) in [
+        (9_999u64, false),
+        (10_000, false),
+        (10_001, true),
+        (10_002, true),
+    ] {
+        let mut generator = UuidV7Generator::new();
+        let first = generator.next_from_parts(now, random(0x10, 0)).unwrap();
+        let uuid = generator
+            .next_from_parts(now - behind, random(0x40, 0))
+            .unwrap();
+        if again {
+            assert_eq!((time_of(uuid), counter_of(uuid)), (now - behind, 0x40));
+            assert!(uuid < first);
+        } else {
+            assert_eq!((time_of(uuid), counter_of(uuid)), (now, 0x11), "{behind}");
+        }
+    }
+
+    // The bound is measured from the largest time the clock gave, not
+    // from the time of the last UUID. Full counters move that time
+    // ahead of the clock; this is not a wrong clock, however far it
+    // goes, and never starts the generator again.
+    let mut generator = UuidV7Generator::new();
+    let mut last = generator.next_from_parts(now, [0xFF; 10]).unwrap();
+    // 2 049 UUIDs fill a counter that began at 0x7FF; 30 000 000 calls
+    // would be needed to run 10 seconds ahead. Here: 12 milliseconds.
+    for _ in 0..(12 * 2_049) {
+        let uuid = generator.next_from_parts(now, [0xFF; 10]).unwrap();
+        assert!(uuid > last);
+        last = uuid;
+    }
+    assert_eq!(time_of(last), now + 12);
+    // And a generator whose time is far ahead through a state that the
+    // test builds by hand-sized steps: the clock stays where it was, the
+    // order is kept.
+    let (mut generator, at) = generator_at(now, 0xFFF);
+    let mut last = at;
+    for _ in 0..5_000 {
+        let uuid = generator.next_from_parts(now - 10_000, [0xFF; 10]).unwrap();
+        assert!(uuid > last);
+        last = uuid;
+    }
+
+    // At the last millisecond a full counter is `exhausted` for every
+    // clock up to 10 seconds below, and no longer for ever.
+    let (mut generator, _) = generator_at(LAST_MILLIS, 0xFFF);
+    for clock in [LAST_MILLIS, LAST_MILLIS - 10_000] {
+        let error = generator.next_from_parts(clock, [0; 10]).unwrap_err();
+        assert_eq!(error.code(), codes::UUID_EXHAUSTED);
+    }
+    let uuid = generator.next_from_parts(now, random(7, 0)).unwrap();
+    assert_eq!((time_of(uuid), counter_of(uuid)), (now, 7));
+    // The reviewer's run: one reading at the last millisecond, then the
+    // right time again. It gave 2 049 UUIDs and then `exhausted`.
+    let mut generator = UuidV7Generator::new();
+    generator.next_from_parts(now, [0xFF; 10]).unwrap();
+    generator.next_from_parts(LAST_MILLIS, [0xFF; 10]).unwrap();
+    for _ in 0..10_000 {
+        let uuid = generator.next_from_parts(now, [0xFF; 10]).unwrap();
+        assert!(time_of(uuid) < now + 10);
+    }
+
+    // The real calls carry a time near the real clock.
+    #[cfg(unix)]
+    {
+        let real = Uuid::v7().unwrap();
+        let mut own = UuidV7Generator::new();
+        let other = own.next().unwrap();
+        assert!(time_of(real).abs_diff(time_of(other)) < 60_000);
+    }
+}
+
+#[test]
 fn the_seed_has_eleven_bits() {
     // U11
     let mut generator = UuidV7Generator::new();
@@ -379,7 +493,14 @@ fn exhausted_at_the_last_millisecond() {
     // U12
     let (mut generator, at_fff) = generator_at(LAST_MILLIS, 0xFFF);
     assert_eq!(at_fff.to_string(), "ffffffff-ffff-7fff-8000-000000000000");
-    for clock in [LAST_MILLIS, 0, 1_000, LAST_MILLIS] {
+    // For every clock up to 10 seconds below; a clock further below is
+    // a corrected clock (U53).
+    for clock in [
+        LAST_MILLIS,
+        LAST_MILLIS - 10_000,
+        LAST_MILLIS - 1_000,
+        LAST_MILLIS,
+    ] {
         let error = generator
             .next_from_parts(clock, random(0x7FF, 1))
             .unwrap_err();
@@ -407,7 +528,9 @@ fn exhausted_at_the_last_millisecond() {
     assert_eq!(error.code(), codes::UUID_EXHAUSTED);
     // One millisecond earlier there is room: the time moves to the last.
     let (mut generator, _) = generator_at(LAST_MILLIS - 1, 0xFFF);
-    let moved = generator.next_from_parts(0, random(0x7FF, 0)).unwrap();
+    let moved = generator
+        .next_from_parts(LAST_MILLIS - 101, random(0x7FF, 0))
+        .unwrap();
     assert_eq!((time_of(moved), counter_of(moved)), (LAST_MILLIS, 0x7FF));
 }
 
@@ -511,7 +634,7 @@ fn random_clocks_never_break_the_order() {
     // until an error, the error is a documented one, and after an error
     // the generator goes on as if the call had not been made.
     let mut rng = Rng::new(common::DEFAULT_SEED);
-    let (mut exhausted, mut too_far) = (0u32, 0u32);
+    let (mut exhausted, mut too_far, mut corrections) = (0u32, 0u32, 0u32);
     for round in 0..200 {
         let mut generator = UuidV7Generator::new();
         let mut clock: u64 = match round % 4 {
@@ -521,6 +644,7 @@ fn random_clocks_never_break_the_order() {
             _ => 1_645_557_742_000,
         };
         let mut last: Option<Uuid> = None;
+        let mut high = 0u64;
         // Some rounds begin just before the end of time and run long
         // enough to fill the last millisecond.
         let near_the_end = round % 8 == 2;
@@ -528,12 +652,18 @@ fn random_clocks_never_break_the_order() {
             let (at, uuid) = generator_at(LAST_MILLIS - 1, 0xFE0);
             generator = at;
             last = Some(uuid);
+            high = LAST_MILLIS - 1;
         }
         for _ in 0..(if near_the_end { 6_000 } else { 500 }) {
             clock = match rng.below(10) {
                 0..=3 => clock,
                 4..=5 => clock.saturating_add(1 + rng.below(3)),
+                6 if near_the_end => clock.saturating_sub(1 + rng.below(50)),
                 6 => clock.saturating_sub(1 + rng.below(5_000)),
+                // A clock far from where it was is a corrected clock
+                // when it is below. The rounds near the end of time
+                // stay there, so that the last millisecond fills up.
+                7 if near_the_end => LAST_MILLIS - rng.below(5_000),
                 7 => rng.below(1 << 48),
                 8 => LAST_MILLIS - rng.below(2),
                 _ => (1 << 48) + rng.below(4),
@@ -549,7 +679,18 @@ fn random_clocks_never_break_the_order() {
             match generator.next_from_parts(clock, bytes) {
                 Ok(uuid) => {
                     assert_v7(uuid);
-                    if let Some(last) = last {
+                    // More than 10 seconds below the largest clock so
+                    // far: a corrected clock. The generator starts
+                    // again; the order does not hold across it.
+                    let corrected = last.is_some() && high.saturating_sub(clock) > 10_000;
+                    if corrected {
+                        corrections += 1;
+                        assert_eq!(time_of(uuid), clock);
+                        high = clock;
+                    } else {
+                        high = high.max(clock);
+                    }
+                    if let Some(last) = last.filter(|_| !corrected) {
                         assert!(uuid > last, "{uuid} after {last}");
                         // The time never goes back, and never jumps past
                         // the clock by more than one step.
@@ -579,26 +720,34 @@ fn random_clocks_never_break_the_order() {
             }
         }
     }
-    // Both errors were met, many times.
+    // Both errors were met, many times, and so were corrected clocks.
     assert!(too_far > 1_000, "{too_far}");
     assert!(exhausted > 1_000, "{exhausted}");
+    assert!(corrections > 1_000, "{corrections}");
 }
 
-/// The state step of proposal 5.3, written a second time: the state is
-/// the time and the counter of the last UUID, or nothing.
-fn model(state: &mut Option<(u64, u16)>, now: u64, bytes: [u8; 10]) -> Result<u128, &'static str> {
+/// The state step of proposal 5.3, written a second time, with the
+/// rule for a corrected clock (finding S4 of the security review): the
+/// state is the time and the counter of the last UUID and the largest
+/// clock reading so far, or nothing.
+type ModelState = Option<(u64, u16, u64)>;
+
+fn model(state: &mut ModelState, now: u64, bytes: [u8; 10]) -> Result<u128, &'static str> {
     if now > LAST_MILLIS {
         return Err(codes::CLOCK_TOO_FAR);
     }
     let seed = (u16::from(bytes[0]) * 256 + u16::from(bytes[1])) % 0x800;
-    let (time, counter) = match *state {
-        None => (now, seed),
-        Some((last, _)) if now > last => (now, seed),
-        Some((last, counter)) if counter < 0xFFF => (last, counter + 1),
-        Some((last, _)) if last == LAST_MILLIS => return Err(codes::UUID_EXHAUSTED),
-        Some((last, _)) => (last + 1, seed),
+    let (time, counter, high) = match *state {
+        None => (now, seed, now),
+        Some((last, _, high)) if now > last => (now, seed, high.max(now)),
+        // More than 10 seconds below the largest reading: start again.
+        Some((_, _, high)) if high - now.min(high) > 10_000 => (now, seed, now),
+        Some((last, counter, high)) if counter < 0xFFF => (last, counter + 1, high.max(now)),
+        Some((last, _, _)) if last == LAST_MILLIS => return Err(codes::UUID_EXHAUSTED),
+        Some((last, _, high)) => (last + 1, seed, high.max(now)),
     };
-    *state = Some((time, counter));
+    *state = Some((time, counter, high));
+    let (time, counter) = (time, counter);
     let mut rand_b = 0u128;
     for &byte in &bytes[2..] {
         rand_b = rand_b * 256 + u128::from(byte);
@@ -620,6 +769,7 @@ fn random_steps_agree_with_a_model_bit_for_bit() {
     // an error leaves the generator where it was.
     let mut rng = Rng::new(common::DEFAULT_SEED ^ 0x49);
     let (mut ok, mut exhausted, mut too_far, mut rollovers) = (0u32, 0u32, 0u32, 0u32);
+    let mut corrections = 0u32;
     let border_times = [0, 1, 2, LAST_MILLIS - 2, LAST_MILLIS - 1, LAST_MILLIS];
     let border_counters = [0u16, 1, 0x7FE, 0x7FF, 0x800, 0xFFD, 0xFFE, 0xFFF];
     for walk in 0..600u64 {
@@ -632,20 +782,27 @@ fn random_steps_agree_with_a_model_bit_for_bit() {
             let counter = border_counters[((walk / 6) % 8) as usize];
             let (at, uuid) = generator_at(time, counter);
             generator = at;
-            state = Some((time, counter));
+            state = Some((time, counter, time));
             last = Some(uuid);
         }
         let mut clock = match walk % 5 {
             0 => 0,
             1 => LAST_MILLIS - rng.below(3),
             2 => rng.below(1 << 48),
-            _ => state.map_or(1_645_557_742_000, |(time, _)| time),
+            _ => state.map_or(1_645_557_742_000, |(time, _, _)| time),
         };
         for step in 0..400 {
             clock = match rng.below(12) {
                 0..=4 => clock,
                 5 => clock.saturating_add(1),
                 6 => clock.saturating_sub(1),
+                // Half of the walks make small moves only (a step back of
+                // more than 10 seconds starts the generator again, and a
+                // walk that does that often never fills a last
+                // millisecond).
+                7 if walk % 2 == 1 => clock.saturating_sub(rng.below(100)),
+                8 if walk % 2 == 1 => clock.max(LAST_MILLIS - rng.below(2)),
+                9 if walk % 2 == 1 => clock.saturating_add(rng.below(10_000)).min(LAST_MILLIS + 1),
                 7 => clock.saturating_sub(157_680_000_000),
                 8 => *rng.pick(&[0, 1, LAST_MILLIS - 1, LAST_MILLIS, 1 << 48, u64::MAX]),
                 9 => rng.below(1 << 48),
@@ -660,14 +817,21 @@ fn random_steps_agree_with_a_model_bit_for_bit() {
                 _ => {}
             }
             let before = format!("{generator:?}");
-            let counter_before = state.map(|(_, counter)| counter);
+            let counter_before = state.map(|(_, counter, _)| counter);
+            let corrected = state.is_some_and(|(last, _, high)| {
+                clock <= last && clock <= LAST_MILLIS && high - clock.min(high) > 10_000
+            });
             let got = generator.next_from_parts(clock, bytes);
             let want = model(&mut state, clock, bytes);
             match (got, want) {
                 (Ok(uuid), Ok(value)) => {
                     assert_eq!(uuid.to_u128(), value, "walk {walk} step {step}");
                     assert_v7(uuid);
-                    if let Some(last) = last {
+                    if corrected {
+                        corrections += 1;
+                        assert_eq!(time_of(uuid), clock);
+                    }
+                    if let Some(last) = last.filter(|_| !corrected) {
                         assert!(uuid > last, "walk {walk} step {step}");
                         assert!(uuid.to_string() > last.to_string());
                         if counter_before == Some(0xFFF) && time_of(uuid) == time_of(last) + 1 {
@@ -694,6 +858,7 @@ fn random_steps_agree_with_a_model_bit_for_bit() {
     assert!(exhausted > 1_000, "{exhausted}");
     assert!(too_far > 1_000, "{too_far}");
     assert!(rollovers > 10, "{rollovers}");
+    assert!(corrections > 1_000, "{corrections}");
 }
 
 #[test]

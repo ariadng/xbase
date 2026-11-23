@@ -29,6 +29,7 @@ cp "$ROOT/Cargo.toml" "$PRISTINE/Cargo.toml"
 [ -f "$ROOT/Cargo.lock" ] && cp "$ROOT/Cargo.lock" "$PRISTINE/Cargo.lock"
 cp "$ROOT/tools/check.sh" "$ROOT/tools/clippy-allow.txt" "$PRISTINE/tools/"
 cp "$ROOT/docs/plan/proposal.md" "$PRISTINE/docs/plan/proposal.md"
+cp "$ROOT/docs/plan/catalogue-additions.md" "$PRISTINE/docs/plan/catalogue-additions.md"
 
 HEADER='// This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -966,6 +967,271 @@ must_fail "no proposal to read the catalogue from" "proposal.md is missing"
 
 fresh; sed -i.bak 's/^## 7\. Edge-case catalogue$/## 7. Cases/; s/^### 7\.\([0-9]*\) \(.*\) (\([A-Z]\))$/### 7.\1 \2/' "$W/docs/plan/proposal.md"
 must_fail "a proposal whose catalogue headings lost their letters" "no catalogue IDs found"
+
+# The catalogue has a second file: the items that were added after the
+# proposal was written (docs/plan/catalogue-additions.md).
+grep -q '^| G83 |' "$PRISTINE/docs/plan/catalogue-additions.md" || echo "selftest: the row of G83 in catalogue-additions.md moved; update these cases"
+grep -q '^    // G83 ' "$PRISTINE/tests/log_caps.rs" || echo "selftest: the '// G83' comments of tests/log_caps.rs moved; update these cases"
+
+fresh; rm "$W/docs/plan/catalogue-additions.md"
+must_fail "no file of added catalogue items" "catalogue-additions.md is missing"
+
+fresh; sed -i.bak 's/^| \([A-Z][0-9]*\) |/| item \1 |/' "$W/docs/plan/catalogue-additions.md"
+must_fail "a file of added items whose rows lost their IDs" "no catalogue IDs found in docs/plan/catalogue-additions.md"
+
+# An added item whose test lost its comment: reported day to day, a
+# failure at release, and named.
+fresh; sed -i.bak 's|^\([[:space:]]*\)// G83.*$|\1// see the item on half lines|' "$W/tests/log_caps.rs"
+must_pass "an added item without a test: the day-to-day run"
+CASES=$((CASES + 1))
+if ! printf '%s\n' "$OUT" | grep '^  info  catalogue:' | grep -q -E '(: |, )G 1(,|$)'; then
+    broken "an added item without a test is not counted"
+fi
+must_fail_release "an added item without a test, at release" "catalogue:"
+CASES=$((CASES + 1))
+if ! printf '%s\n' "$OUT" | grep -q -E '(^| )G83( |$)'; then
+    broken "an added item without a test: the release run does not list G83"
+fi
+
+# A new row in the file of added items is a new item that needs a test.
+fresh; printf '| Z1 | an input | a result | the self-test |\n' >> "$W/docs/plan/catalogue-additions.md"
+must_fail_release "a new added item with no test" "catalogue:"
+CASES=$((CASES + 1))
+if ! printf '%s\n' "$OUT" | grep -q -E '(^| )Z1( |$)'; then
+    broken "a new row of catalogue-additions.md is not read as an item"
+fi
+fresh; printf '| Z1 | an input | a result | the self-test |\n' >> "$W/docs/plan/catalogue-additions.md"
+sed -i.bak 's|^    // E7$|    // E7, Z1|' "$W/tests/error.rs"
+CASES=$((CASES + 1))
+run_check --no-cargo --release --no-selftest
+if [ "$STATUS" -ne 0 ]; then
+    broken "a new added item with a test that names it: the release run fails"
+elif [ "$VERBOSE" -eq 1 ]; then
+    echo "ok  a new added item with a test that names it passes the release run"
+fi
+
+# An ID that is already an item of the proposal cannot be added again.
+fresh; printf '| E7 | an input | a result | the self-test |\n' >> "$W/docs/plan/catalogue-additions.md"
+must_fail "an added item with the ID of an item of the proposal" "is already an item of the proposal"
+
+# ---------------------------------------------------------------------
+# The gaps of the final security review (docs/security-review.md, S6): a
+# backtrace, available_parallelism, a thread, and code in doc examples
+# and in tests.
+# ---------------------------------------------------------------------
+fresh; probe <<'EOF'
+pub(crate) fn zz_bad() {
+    let _ = std::backtrace::Backtrace::capture();
+}
+EOF
+must_fail "S6: a backtrace (reads RUST_BACKTRACE)" "no backtrace"
+
+fresh; probe <<'EOF'
+use std::backtrace as zz;
+pub(crate) fn zz_bad() {
+    let _ = zz::Backtrace::force_capture();
+}
+EOF
+must_fail "S6: a backtrace through a renamed module" "no backtrace"
+
+fresh; probe <<'EOF'
+pub(crate) fn zz_bad() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+EOF
+must_fail "S6: available_parallelism (opens files under /sys and /proc)" "no available_parallelism"
+
+fresh; probe <<'EOF'
+pub(crate) fn zz_bad() {
+    let _ = std::thread::spawn(|| ()).join();
+}
+EOF
+must_fail "S6: a new thread" "no std::thread and no spawn"
+
+fresh; probe <<'EOF'
+use std::thread as zz;
+pub(crate) fn zz_bad() {
+    zz::scope(|_| ());
+}
+EOF
+must_fail "S6: the thread module under another name" "no std::thread and no spawn"
+
+fresh; probe <<'EOF'
+thread_local! {
+    static ZZ: core::cell::Cell<u8> = const { core::cell::Cell::new(0) };
+}
+pub(crate) fn zz_fine() -> u8 {
+    ZZ.with(core::cell::Cell::get)
+}
+EOF
+must_pass "S6: thread_local! is what the library may use"
+
+# Doc examples: the reviewer's change was one hidden line in the example
+# of VERSION that started a program, read HOME, opened a TCP connection
+# and wrote a file. `cargo test` ran it.
+VERSION_ANCHOR='/// assert_eq!(xbase::VERSION, "2026.11.0");'
+grep -q -x -F -- "$VERSION_ANCHOR" "$PRISTINE/src/lib.rs" || echo "selftest: the example of VERSION in src/lib.rs moved; update these cases"
+
+fresh; insert_after src/lib.rs "$VERSION_ANCHOR" '/// # let _ = std::process::Command::new(\"true\").status();'
+must_fail "S6: a hidden doc line that starts a program" "doc examples: no child program"
+
+fresh; insert_after src/lib.rs "$VERSION_ANCHOR" '/// # let _ = std::env::var(\"HOME\");'
+must_fail "S6: a hidden doc line that reads the environment" "doc examples: no environment variable"
+
+fresh; insert_after src/lib.rs "$VERSION_ANCHOR" '/// # let _ = std::net::TcpStream::connect(\"127.0.0.1:9\");'
+must_fail "S6: a hidden doc line that opens a socket" "doc examples: no socket"
+
+fresh; insert_after src/lib.rs "$VERSION_ANCHOR" '/// # let _ = std::fs::write(\"/tmp/zz\", \"x\");'
+must_fail "S6: a hidden doc line that writes a file" "doc examples: no file system"
+
+fresh; insert_after src/lib.rs "$VERSION_ANCHOR" '/// let _ = std::fs::read(\"/etc/hostname\");'
+must_fail "S6: a visible doc line that reads a file" "doc examples: no file system"
+
+fresh; insert_after src/lib.rs "$VERSION_ANCHOR" '/// # use std::{net::UdpSocket as Zz}; let _ = Zz::bind(\"127.0.0.1:0\");'
+must_fail "S6: a socket through a braced use list with a new name" "doc examples: no socket"
+
+fresh; insert_after src/lib.rs "$VERSION_ANCHOR" '/// # unsafe { core::hint::unreachable_unchecked() }'
+must_fail "S6: unsafe in a doc example" "doc examples: no unsafe"
+
+fresh; insert_after src/lib.rs "$VERSION_ANCHOR" '/// # std::thread::sleep(std::time::Duration::from_secs(1));'
+must_fail "S6: a doc example that sleeps" "doc examples: no stdin, sleep, thread"
+
+fresh; insert_after src/lib.rs "$VERSION_ANCHOR" '/// # std::process::exit(0);'
+must_fail "S6: a doc example that ends the test program" "doc examples: no child program, exit or abort"
+
+# The same in a module comment, in a fence with attributes, and in a
+# fence of tildes.
+fresh; probe <<'EOF'
+//! A probe.
+//!
+//! ```no_run
+//! let _ = std::process::Command::new("true").status();
+//! ```
+
+pub(crate) fn zz_fine() {}
+EOF
+must_fail "S6: a module doc example marked no_run" "doc examples: no child program"
+
+fresh; probe <<'EOF'
+/// A probe.
+///
+/// ```rust,should_panic
+/// # fn main() { let _ = std::env::args().count(); }
+/// ```
+pub(crate) fn zz_fine() {}
+EOF
+must_fail "S6: a doc example with two attributes" "doc examples: no environment variable"
+
+fresh; probe <<'EOF'
+/// A probe.
+///
+/// ~~~
+/// let _ = std::fs::File::open("/etc/passwd");
+/// ~~~
+pub(crate) fn zz_fine() {}
+EOF
+must_fail "S6: a doc example in a fence of tildes" "doc examples: no file system"
+
+fresh; probe <<'EOF'
+/// A probe.
+///
+/// ```
+/// let addr = std::net::Ipv4Addr::LOCALHOST;
+/// # let _ = addr;
+/// ```
+pub(crate) fn zz_fine() {}
+EOF
+must_pass "S6: the address type in a doc example is let through"
+
+fresh; probe <<'EOF'
+/// A probe. What a shell would do:
+///
+/// ```text
+/// env HOME=/tmp process --net
+/// ```
+pub(crate) fn zz_fine() {}
+EOF
+must_pass "S6: a text fence is not code"
+
+# The reader of doc comments must not go blind without anyone seeing it.
+fresh; find "$W/src" -name '*.rs' -exec sed -i.bak 's|^\([[:space:]]*\)//[/!] ```.*$|\1// (a fence was here)|' {} +
+find "$W/src" -name '*.bak' -delete
+must_fail "S6: no doc example is found at all" "the reader of doc comments is broken"
+
+# Tests.
+fresh; cat >> "$W/tests/hex.rs" <<'EOF'
+
+#[test]
+fn zz_bad() {
+    let _ = std::net::TcpStream::connect("127.0.0.1:9");
+}
+EOF
+must_fail "S6: a test that opens a socket" "tests: no socket"
+
+fresh; cat >> "$W/tests/hex.rs" <<'EOF'
+
+#[test]
+fn zz_bad() {
+    use std::net::*;
+    let _ = UdpSocket::bind("127.0.0.1:0");
+}
+EOF
+must_fail "S6: a test with a glob import of std::net" "tests: no socket"
+
+fresh; cat >> "$W/tests/hex.rs" <<'EOF'
+
+#[test]
+fn zz_bad() {
+    let _ = std::process::Command::new("true").status();
+}
+EOF
+must_fail "S6: a test outside tests/random.rs that starts a program" "tests: a child program only in tests/random.rs"
+
+fresh; cat >> "$W/tests/common/mod.rs" <<'EOF'
+
+pub fn zz_bad() {
+    let _ = std::process::Command::new("true").status();
+}
+EOF
+must_fail "S6: a test helper that starts a program" "tests: a child program only in tests/random.rs"
+
+fresh; cat >> "$W/tests/hex.rs" <<'EOF'
+
+#[test]
+fn zz_bad() {
+    let _ = std::fs::write("/tmp/zz", "x");
+}
+EOF
+must_fail "S6: a test that writes a file" "tests: no write to the file system"
+
+fresh; cat >> "$W/tests/hex.rs" <<'EOF'
+
+#[test]
+fn zz_bad() {
+    let _ = std::fs::File::create("/tmp/zz");
+}
+EOF
+must_fail "S6: a test that creates a file" "tests: no write to the file system"
+
+fresh; cat >> "$W/tests/hex.rs" <<'EOF'
+
+#[test]
+fn zz_bad() {
+    let value = 1u8;
+    let _ = unsafe { core::ptr::read(&value) };
+}
+EOF
+must_fail "S6: a test with an unsafe block" "tests: no unsafe code"
+
+fresh; cat >> "$W/tests/hex.rs" <<'EOF'
+
+#[test]
+fn zz_fine() {
+    let addr: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let _ = (addr, std::fs::read("/no/such/file"), "an unsafe character, a process");
+}
+EOF
+must_pass "S6: a test that reads a file, parses an address and says the words in a string"
 
 # ---------------------------------------------------------------------
 # The evasions of the wave 1 review (docs/review/wave1-errors-logging.md,

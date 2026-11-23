@@ -49,7 +49,12 @@ impl Model {
     }
 
     fn with_padding(mut self, padding: Padding) -> Model {
-        self.padding = padding;
+        // Crockford's base32 has no padding: the option is asked for
+        // here all the same, and the model says that it does nothing
+        // (C16, defect D7 of the edge-case audit).
+        if !self.crockford {
+            self.padding = padding;
+        }
         self.codec = self.codec.decode_padding(padding);
         self
     }

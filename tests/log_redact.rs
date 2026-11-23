@@ -289,6 +289,8 @@ fn telling_keys_are_redacted_for_every_kind_of_value() {
 
 #[test]
 fn every_word_of_the_list_hides_in_any_case_and_any_place() {
+    // G27 (named here after the edge-case audit: this is the test that
+    // holds every word of the list, `passwd` and `credential` too).
     let words = [
         "password",
         "passwd",
@@ -430,14 +432,77 @@ fn what_the_default_words_do_not_hide_is_pinned() {
         "card_number",
         "dsn",
         "database_url",
-        // Look-alikes: a zero-width space inside the word, full-width
-        // letters, a Cyrillic letter in place of a Latin one.
-        "pass\u{200b}word",
+        // Look-alikes: full-width letters, a Cyrillic letter in place
+        // of a Latin one, digits in place of letters.
         "ｐａｓｓｗｏｒｄ",
         "p\u{430}ssword",
+        "pa55word",
     ] {
         assert!(!is_hidden(DEFAULT, key), "{key:?}");
     }
+}
+
+#[test]
+fn a_key_that_prints_as_a_hidden_word_is_hidden() {
+    // G78 (a new item; see docs/plan/catalogue-additions.md)
+    // Defect D5 of the edge-case audit: the text sink printed the keys
+    // `pass\tword`, `pass/word` and `pass:word` as `pass_word`, with
+    // the value in the open. Redaction now looks at the key with
+    // everything but letters and digits taken out, in both sinks.
+    let keys = [
+        "pass\tword",
+        "pass/word",
+        "pass:word",
+        "pass word",
+        "pass\nword",
+        "pass\u{200b}word",
+        "pa\u{ad}ssword",
+        "pass\u{a0}word",
+        "pass\u{e9}word",
+        "p\0a\0s\0s\0w\0o\0r\0d",
+        "to=ken",
+        "api/key",
+        "Private Key!",
+        "se\"cret",
+    ];
+    for key in keys {
+        assert!(is_hidden(DEFAULT, key), "{key:?}");
+        // The exact lines: the marker is nowhere in them.
+        let shown = text(DEFAULT, &[Field::new(key, MARKER.to_value())]);
+        assert!(shown.ends_with("=[redacted]"), "{key:?}: {shown}");
+        assert!(!shown.contains(MARKER));
+    }
+    assert_eq!(
+        text(
+            DEFAULT,
+            &[
+                Field::new("pass\tword", MARKER.to_value()),
+                Field::new("pass/word", MARKER.to_value()),
+                Field::new("pass:word", MARKER.to_value()),
+            ]
+        ),
+        "pass_word=[redacted] pass_word_2=[redacted] pass_word_3=[redacted]"
+    );
+    // With the list turned off they are shown, like every key.
+    let off = Setup {
+        defaults_off: true,
+        words: &[],
+    };
+    assert!(!is_hidden(off, "pass\tword"));
+    // An added word is matched the same way.
+    let setup = Setup {
+        defaults_off: true,
+        words: &["Card Number"],
+    };
+    for key in [
+        "card\tnumber",
+        "card/number",
+        "CARD\u{200b}NUMBER",
+        "cardNumber",
+    ] {
+        assert!(is_hidden(setup, key), "{key:?}");
+    }
+    assert!(!is_hidden(setup, "card"));
 }
 
 #[test]
@@ -482,9 +547,70 @@ fn the_whole_key_decides_also_past_the_part_that_is_shown() {
     // The word is split by the cut.
     let key = format!("{}password", "x".repeat(60));
     assert!(is_hidden(DEFAULT, &key));
-    // A very long harmless key is still shown.
-    assert!(!is_hidden(DEFAULT, &"x".repeat(5_000)));
+    // A long harmless key is still shown, up to 1 024 bytes, and a
+    // word at the very end of such a key is found.
+    assert!(!is_hidden(DEFAULT, &"x".repeat(1_024)));
+    assert!(is_hidden(DEFAULT, &format!("{}token", "x".repeat(1_019))));
+    // A key longer than 1 024 bytes is hidden without being read
+    // (finding S2 of the security review): hiding is the safe side.
+    assert!(is_hidden(DEFAULT, &"x".repeat(1_025)));
+    assert!(is_hidden(DEFAULT, &"x".repeat(5_000)));
     assert!(is_hidden(DEFAULT, &format!("{}token", "x".repeat(5_000))));
+    let off = Setup {
+        defaults_off: true,
+        words: &[],
+    };
+    assert!(!is_hidden(off, &"x".repeat(1_024)));
+    assert!(is_hidden(off, &"x".repeat(1_025)));
+}
+
+#[test]
+fn a_key_of_eight_megabytes_costs_no_time() {
+    // G82 (a new item; see docs/plan/catalogue-additions.md)
+    // Finding S2 of the security review: the redaction check walked the
+    // whole key once for each word, at about 2 MB a second. One field
+    // with an 8 MB key took four seconds, 64 of them four minutes. The
+    // work runs on a thread of its own, so that the old cost fails the
+    // test and does not hold the run.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let keys = [
+            "A".repeat(8 << 20),
+            "passwor".repeat((8 << 20) / 7),
+            "_".repeat(8 << 20),
+            "\u{130}".repeat(4 << 20),
+        ];
+        let mut lines = Vec::new();
+        for json in [false, true] {
+            let sink = if json {
+                MemorySink::json()
+            } else {
+                MemorySink::text()
+            };
+            let logger = Logger::new(sink.clone());
+            for _ in 0..20 {
+                for key in &keys {
+                    let fields: Vec<Field<'_>> = (0..64)
+                        .map(|_| Field::new(key, MARKER.to_value()))
+                        .collect();
+                    logger.log(Level::Info, "t", &"m", &fields);
+                }
+            }
+            lines.extend(sink.lines());
+        }
+        let _ = sender.send(lines);
+    });
+    let lines = receiver
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("logging fields with very long keys took more than a minute");
+    worker.join().unwrap();
+    assert_eq!(lines.len(), 2 * 20 * 4);
+    for line in lines {
+        // Each of the 64 values is hidden, and the key is cut to 64 bytes.
+        assert!(!line.contains(MARKER));
+        assert_eq!(line.matches("[redacted]").count(), 64);
+        assert!(line.len() < 64 * 200, "{}", line.len());
+    }
 }
 
 #[test]
