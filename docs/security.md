@@ -2,7 +2,7 @@
 
 This file says what xbase protects against, how, where the protection stops, and how to report a problem.
 
-Version described: xbase 2026.11.0.
+Version described: xbase 2026.12.0.
 
 ## Contents
 

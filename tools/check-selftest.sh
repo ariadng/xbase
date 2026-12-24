@@ -1069,7 +1069,7 @@ must_pass "S6: thread_local! is what the library may use"
 # Doc examples: the reviewer's change was one hidden line in the example
 # of VERSION that started a program, read HOME, opened a TCP connection
 # and wrote a file. `cargo test` ran it.
-VERSION_ANCHOR='/// assert_eq!(xbase::VERSION, "2026.11.0");'
+VERSION_ANCHOR='/// assert_eq!(xbase::VERSION, "2026.12.0");'
 grep -q -x -F -- "$VERSION_ANCHOR" "$PRISTINE/src/lib.rs" || echo "selftest: the example of VERSION in src/lib.rs moved; update these cases"
 
 fresh; insert_after src/lib.rs "$VERSION_ANCHOR" '/// # let _ = std::process::Command::new(\"true\").status();'

@@ -386,7 +386,7 @@ fn implements_std_error<T: std::error::Error>() {}
 fn the_crate_root() {
     let version: &str = xbase::VERSION;
     assert_eq!(version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(version, "2026.11.0");
+    assert_eq!(version, "2026.12.0");
 
     // The re-exports at the root are the same types as in their modules.
     let _: fn(xbase::Error) -> xbase::error::Error = |e| e;

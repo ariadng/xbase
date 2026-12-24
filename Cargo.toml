@@ -1,6 +1,6 @@
 [package]
 name = "xbase"
-version = "2026.11.0"
+version = "2026.12.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Errors, logging, OS random numbers, UUID and ULID IDs, and base64, hex and base32 encodings for Rust, built on std only."

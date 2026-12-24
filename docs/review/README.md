@@ -1,5 +1,7 @@
 # How xbase 2026.11.0 was reviewed
 
+The release was renumbered from 2026.11.0 to 2026.12.0 on 2026-12-24, because it slipped into December. Only the version number changed; the library code is the code that was reviewed. The records here keep the number they were written with.
+
 An index of the review records in this directory, for a reader who wants to know what was looked at, what was found, what was done about it, and what nobody checked.
 
 Every number here was taken from the record it points to, or measured on the final tree.

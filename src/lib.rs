@@ -351,6 +351,6 @@ pub use uuid::Uuid;
 /// # Examples
 ///
 /// ```
-/// assert_eq!(xbase::VERSION, "2026.11.0");
+/// assert_eq!(xbase::VERSION, "2026.12.0");
 /// ```
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

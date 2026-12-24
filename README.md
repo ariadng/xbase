@@ -24,23 +24,23 @@ xbase is the foundation library of a family of libraries (see [Layers](#layers))
 
 ```toml
 [dependencies]
-xbase = "2026.11"
+xbase = "2026.12"
 ```
 
 Minimum Rust version: 1.85 (edition 2024).
 
 ### Versions
 
-xbase uses calendar versions: `YEAR.MONTH.PATCH`. The first release is `2026.11.0`.
+xbase uses calendar versions: `YEAR.MONTH.PATCH`. The first release is `2026.12.0`.
 
-- Within one calendar year, releases only add things. `xbase = "2026.11"` is safe to update through all of 2026.
+- Within one calendar year, releases only add things. `xbase = "2026.12"` is safe to update through all of 2026.
 - A breaking change can only come with the first release of a new year.
 - An error code, once released, keeps its text and its meaning.
 - [`CHANGELOG.md`](CHANGELOG.md) lists what each release holds.
 
 ### Platform support
 
-**2026.11.0 is tested on Linux only** (x86-64). The full statement is under [Platforms](#platforms). In short: on macOS and other Unix systems everything is expected to work, but nothing was run there; on Windows everything works by design except operating-system random numbers, which return an error.
+**2026.12.0 is tested on Linux only** (x86-64). The full statement is under [Platforms](#platforms). In short: on macOS and other Unix systems everything is expected to work, but nothing was run there; on Windows everything works by design except operating-system random numbers, which return an error.
 
 ## A short tour
 
@@ -304,7 +304,7 @@ The threat list, with the design point and the test behind each row, is in [`doc
 
 ## Platforms
 
-**2026.11.0 is tested on Linux only** (x86-64, glibc, kernel 6.18 on the build machine).
+**2026.12.0 is tested on Linux only** (x86-64, glibc, kernel 6.18 on the build machine).
 
 | Platform | Errors, encodings, `Secret`, `ct`, UUID and ULID parsing and `*_from_parts` | Logging | OS random; `Uuid::v4`, `Uuid::v7`, `Ulid::new`, `Ulid::monotonic`, `random::*` | Status |
 |---|---|---|---|---|

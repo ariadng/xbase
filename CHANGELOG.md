@@ -4,10 +4,10 @@ xbase uses calendar versions: `YEAR.MONTH.PATCH`. Within one calendar year relea
 
 ## Planned
 
-- **macOS and Windows, run in CI.** 2026.11.0 is tested on Linux only. The code is type-checked and linted for one macOS, one Windows and one wasm target, but no test run on them stands behind this release.
-- **Random numbers on Windows.** Not supported in 2026.11.0: every random function returns an error there. Safe Rust with the standard library alone cannot reach the random source of Windows. The plan is to wait for `std::random` to become stable.
+- **macOS and Windows, run in CI.** 2026.12.0 is tested on Linux only. The code is type-checked and linted for one macOS, one Windows and one wasm target, but no test run on them stands behind this release.
+- **Random numbers on Windows.** Not supported in 2026.12.0: every random function returns an error there. Safe Rust with the standard library alone cannot reach the random source of Windows. The plan is to wait for `std::random` to become stable.
 
-## 2026.11.0
+## 2026.12.0
 
 The first release.
 
@@ -60,7 +60,7 @@ All of them, with the reason for each, are in [`docs/security.md`](docs/security
 
 ### Platform support
 
-**2026.11.0 is tested on Linux only** (x86-64, glibc, kernel 6.18 on the build machine).
+**2026.12.0 is tested on Linux only** (x86-64, glibc, kernel 6.18 on the build machine).
 
 | Platform | Errors, encodings, `Secret`, `ct`, UUID and ULID parsing and `*_from_parts` | Logging | OS random; `Uuid::v4`, `Uuid::v7`, `Ulid::new`, `Ulid::monotonic`, `random::*` | Status |
 |---|---|---|---|---|
