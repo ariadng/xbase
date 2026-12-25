@@ -100,8 +100,9 @@ info() { printf '  info  %s\n' "$1"; }
 show() { printf '%s\n' "$1" | sed 's/^/          /' | head -"${2:-20}"; }
 
 # The line that starts a test module, and the line that must follow it.
-TEST_ATTR='^#\[cfg\(test\)\][[:space:]]*$'
-TEST_MOD='^(pub\(crate\) )?mod [A-Za-z_0-9]+ \{[[:space:]]*$'
+# No backslash in either: `awk -v` reads escapes, and mawk and gawk differ there.
+TEST_ATTR='^#[[]cfg[(]test[)][]][[:space:]]*$'
+TEST_MOD='^(pub[(]crate[)] )?mod [A-Za-z_0-9]+ [{][[:space:]]*$'
 
 # Prints the library code of every source file as "path:line:text": no test
 # modules, no `//` comment lines, and no trailing `// ...` comment (cut only
