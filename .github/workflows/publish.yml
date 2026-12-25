@@ -1,0 +1,127 @@
+# Publishes xbase to crates.io, then tags the released commit.
+#
+# It starts only by hand: Actions > Publish > Run workflow, on `main`, with
+# the version typed in. The version must be the one in Cargo.toml.
+#
+# There is no stored token. crates.io trusts this file by name (crate
+# settings > Trusted Publishing: owner `ariadng`, repository `xbase`,
+# workflow `publish.yml`) and hands out a token that lasts a few minutes.
+# If this file is renamed, that setting has to change too.
+#
+# If a job fails, use "Re-run failed jobs". A version that is already on
+# crates.io cannot be published again.
+
+name: Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish, the same as in Cargo.toml"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: "1.97.0"
+
+jobs:
+  check:
+    name: Release check
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: The version is the one in Cargo.toml and has a changelog entry
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          found=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if [ "$found" != "$VERSION" ]; then
+            echo "::error::Cargo.toml has version $found, not the version that was typed in"
+            exit 1
+          fi
+          if ! grep -q -x -F -- "## $VERSION" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no entry for this version"
+            exit 1
+          fi
+      - name: The tag is not taken
+        env:
+          VERSION: ${{ inputs.version }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          tags=$(git ls-remote --tags "$REPO_URL" "refs/tags/$VERSION" "refs/tags/$VERSION^{}")
+          if [ -n "$tags" ] && ! printf '%s\n' "$tags" | grep -q "^$GITHUB_SHA"; then
+            echo "::error::the tag exists and points to another commit"
+            exit 1
+          fi
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          rustup toolchain install "$RUST_VERSION" --profile minimal \
+            --component clippy,rustfmt \
+            --target x86_64-pc-windows-msvc,aarch64-apple-darwin,wasm32-unknown-unknown
+          rustup default "$RUST_VERSION"
+      - name: Release check
+        run: bash tools/check.sh --release
+      - name: Slow tests
+        run: cargo test --release --locked -- --ignored
+
+  publish:
+    name: Publish to crates.io
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Trial run
+        run: cargo publish --locked --dry-run
+      - name: Get a short-lived token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
+
+  tag:
+    name: Tag the release
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Create the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if found=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$VERSION" --jq .sha 2>/dev/null); then
+            if [ "$found" = "$GITHUB_SHA" ]; then
+              echo "the tag is already there"
+              exit 0
+            fi
+            echo "::error::the tag exists and points to another commit"
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$VERSION" -f sha="$GITHUB_SHA"

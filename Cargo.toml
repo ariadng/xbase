@@ -11,7 +11,7 @@ documentation = "https://docs.rs/xbase"
 readme = "README.md"
 keywords = ["error", "logging", "uuid", "ulid", "base64"]
 categories = ["encoding", "rust-patterns", "development-tools::debugging"]
-exclude = ["/tests", "/tools", "/.gitignore"]
+exclude = ["/.github", "/tests", "/tools", "/.gitignore"]
 
 [lib]
 name = "xbase"
